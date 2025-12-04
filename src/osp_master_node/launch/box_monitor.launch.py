@@ -20,7 +20,20 @@ def generate_launch_description() -> LaunchDescription:
     window_name = LaunchConfiguration("window_name")
     window_width = LaunchConfiguration("window_width")
     window_height = LaunchConfiguration("window_height")
+    resume_timeout = LaunchConfiguration("resume_timeout_sec")
     use_sim_time = LaunchConfiguration("use_sim_time")
+    manage_stack = LaunchConfiguration("manage_stack")
+    setup_script_path = LaunchConfiguration("setup_script_path")
+    slam_launch_cmd = LaunchConfiguration("slam_launch_cmd")
+    slam_wait_topic = LaunchConfiguration("slam_wait_topic")
+    slam_wait_timeout = LaunchConfiguration("slam_wait_timeout")
+    nav2_launch_cmd = LaunchConfiguration("nav2_launch_cmd")
+    nav2_wait_topic = LaunchConfiguration("nav2_wait_topic")
+    nav2_wait_timeout = LaunchConfiguration("nav2_wait_timeout")
+    explore_launch_cmd = LaunchConfiguration("explore_launch_cmd")
+    explore_wait_topic = LaunchConfiguration("explore_wait_topic")
+    explore_wait_timeout = LaunchConfiguration("explore_wait_timeout")
+    launch_poll_period = LaunchConfiguration("launch_poll_period")
 
     declare_arguments = [
         DeclareLaunchArgument(
@@ -93,6 +106,66 @@ def generate_launch_description() -> LaunchDescription:
             default_value="False",
             description="Use simulation time if available",
         ),
+        DeclareLaunchArgument(
+            "manage_stack",
+            default_value="True",
+            description="Whether to orchestrate SLAM/Nav2/Explore launches automatically",
+        ),
+        DeclareLaunchArgument(
+            "setup_script_path",
+            default_value="",
+            description="Optional setup script to source before running launch commands",
+        ),
+        DeclareLaunchArgument(
+            "slam_launch_cmd",
+            default_value="ros2 launch turtlebot4_navigation slam.launch.py",
+            description="Command used to launch the SLAM stack",
+        ),
+        DeclareLaunchArgument(
+            "slam_wait_topic",
+            default_value="/map",
+            description="Topic that indicates the SLAM stack is ready",
+        ),
+        DeclareLaunchArgument(
+            "slam_wait_timeout",
+            default_value="60.0",
+            description="Seconds to wait for the SLAM topic",
+        ),
+        DeclareLaunchArgument(
+            "nav2_launch_cmd",
+            default_value="ros2 launch turtlebot4_navigation nav2.launch.py",
+            description="Command used to launch Nav2",
+        ),
+        DeclareLaunchArgument(
+            "nav2_wait_topic",
+            default_value="/navigate_to_pose/_action/status",
+            description="Topic that indicates Nav2 is ready",
+        ),
+        DeclareLaunchArgument(
+            "nav2_wait_timeout",
+            default_value="60.0",
+            description="Seconds to wait for the Nav2 topic",
+        ),
+        DeclareLaunchArgument(
+            "explore_launch_cmd",
+            default_value="ros2 launch explore_lite explore.launch.py",
+            description="Command used to launch explore_lite",
+        ),
+        DeclareLaunchArgument(
+            "explore_wait_topic",
+            default_value="/explore/status",
+            description="Topic that indicates explore_lite is ready",
+        ),
+        DeclareLaunchArgument(
+            "explore_wait_timeout",
+            default_value="60.0",
+            description="Seconds to wait for the explore_lite topic",
+        ),
+        DeclareLaunchArgument(
+            "launch_poll_period",
+            default_value="0.5",
+            description="Polling interval (s) when waiting for topics",
+        ),
     ]
 
     node = Node(
@@ -132,9 +205,40 @@ def generate_launch_description() -> LaunchDescription:
                     window_height,
                     value_type=int,
                 ),
+                "resume_timeout_sec": ParameterValue(
+                    resume_timeout,
+                    value_type=float,
+                ),
                 "use_sim_time": ParameterValue(
                     use_sim_time,
                     value_type=bool,
+                ),
+                "manage_stack": ParameterValue(
+                    manage_stack,
+                    value_type=bool,
+                ),
+                "setup_script_path": setup_script_path,
+                "slam_launch_cmd": slam_launch_cmd,
+                "slam_wait_topic": slam_wait_topic,
+                "slam_wait_timeout": ParameterValue(
+                    slam_wait_timeout,
+                    value_type=float,
+                ),
+                "nav2_launch_cmd": nav2_launch_cmd,
+                "nav2_wait_topic": nav2_wait_topic,
+                "nav2_wait_timeout": ParameterValue(
+                    nav2_wait_timeout,
+                    value_type=float,
+                ),
+                "explore_launch_cmd": explore_launch_cmd,
+                "explore_wait_topic": explore_wait_topic,
+                "explore_wait_timeout": ParameterValue(
+                    explore_wait_timeout,
+                    value_type=float,
+                ),
+                "launch_poll_period": ParameterValue(
+                    launch_poll_period,
+                    value_type=float,
                 ),
             }
         ],

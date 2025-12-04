@@ -32,8 +32,21 @@ The `box_monitor` node runs an Ultralytics YOLO model directly on the RGB stream
 | `device` | `cuda:0` | Device identifier understood by Ultralytics (e.g., `cuda:0`, `cpu`). The node automatically falls back to CPU if CUDA isn't available. |
 | `show_window` | `True` | Whether to pop up an OpenCV window that streams the annotated frames. Set to `False` for headless deployments. |
 | `window_name` | `YOLO Detections` | Name of the OpenCV window. |
-| `window_width` | `960` | Desired window width in pixels. Frames are letterboxed to fit while preserving aspect ratio. |
-| `window_height` | `720` | Desired window height in pixels. Frames are letterboxed to fit while preserving aspect ratio. |
+| `window_width` | `960` | Desired window width in pixels. Frames are scaled and center-cropped to fill the window without black bars. |
+| `window_height` | `720` | Desired window height in pixels. Frames are scaled and center-cropped to fill the window without black bars. |
+| `resume_timeout_sec` | `10.0` | Time (seconds) without seeing the target label before automatically resuming exploration. |
+| `manage_stack` | `True` | Whether the node should launch SLAM, Nav2, and `explore_lite` automatically. |
+| `setup_script_path` | `` | Optional path to a setup script (e.g., `~/ros2_ws/install/setup.bash`) sourced before running launch commands. Leave empty to use the current environment. |
+| `slam_launch_cmd` | `ros2 launch turtlebot4_navigation slam.launch.py` | Command used to start the SLAM stack. |
+| `slam_wait_topic` | `/map` | Topic whose availability indicates the SLAM stack is ready. |
+| `slam_wait_timeout` | `60.0` | Seconds to wait for the SLAM readiness topic. |
+| `nav2_launch_cmd` | `ros2 launch turtlebot4_navigation nav2.launch.py` | Command used to start Nav2. |
+| `nav2_wait_topic` | `/navigate_to_pose/_action/status` | Topic whose availability indicates Nav2 is ready. |
+| `nav2_wait_timeout` | `60.0` | Seconds to wait for the Nav2 readiness topic. |
+| `explore_launch_cmd` | `ros2 launch explore_lite explore.launch.py` | Command used to start `explore_lite`. |
+| `explore_wait_topic` | `/explore/status` | Topic whose availability indicates `explore_lite` is ready. |
+| `explore_wait_timeout` | `60.0` | Seconds to wait for the `explore_lite` readiness topic. |
+| `launch_poll_period` | `0.5` | Polling interval (seconds) when checking for readiness topics. |
 
 ### Running the node
 
@@ -58,6 +71,7 @@ ros2 launch osp_master_node box_monitor.launch.py show_window:=False consecutive
 
 - The OpenCV window automatically highlights the target label in red while other detections remain green.
 - Install [`ultralytics`](https://pypi.org/project/ultralytics/) (and GPU acceleration libraries if desired) in the same environment before running the node.
-- Display frames maintain the original aspect ratio; the window will letterbox/pillarbox as needed instead of stretching the image.
-- Once the `target_label` has been seen for the configured number of frames the node emits `False` on `explore/resume`. The message is only sent once per run; restarting the node or manually resuming exploration re-arms the trigger.
+- Display frames maintain the original aspect ratio; the window zooms/crops slightly so it always fills the requested size without adding black borders.
+- Once the `target_label` has been seen for the configured number of frames the node publishes `False` on `explore/resume` continuously, keeping the robot paused. When the label disappears for `resume_timeout_sec` seconds it publishes `True` to restart `explore_lite`.
+- With `manage_stack:=True` the node launches SLAM → Nav2 → `explore_lite` in sequence, waiting for each readiness topic before continuing and automatically issuing an initial `True` command on `explore/resume`.
 - If you are running on a headless machine, disable the window with `show_window:=False` to avoid OpenCV errors.
