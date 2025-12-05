@@ -9,14 +9,14 @@ import shlex
 import signal
 import subprocess
 import time
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSPresetProfiles
-from geometry_msgs.msg import PoseStamped, TwistStamped
+from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import CompressedImage, LaserScan
 from std_msgs.msg import Bool
@@ -34,6 +34,12 @@ class BoundingBoxPixels:
     y_min: int
     x_max: int
     y_max: int
+
+    def center(self) -> Tuple[float, float]:
+        return (
+            (self.x_min + self.x_max) / 2.0,
+            (self.y_min + self.y_max) / 2.0,
+        )
 
     @classmethod
     def from_xyxy(
@@ -65,6 +71,7 @@ class BoxWorldEstimate:
     position: Tuple[float, float]
     range_m: float
     timestamp: float
+    associated_label: Optional[str] = None
 
 
 class BoxMonitorNode(Node):
@@ -143,6 +150,9 @@ class BoxMonitorNode(Node):
         self.approach_lost_timeout = float(
             self.declare_parameter("approach_lost_timeout", 3.0).value
         )
+        self.approach_detection_frames = int(
+            self.declare_parameter("approach_detection_frames", 5).value
+        )
         self.estimate_wait_seconds = float(
             self.declare_parameter("estimate_wait_seconds", 5.0).value
         )
@@ -185,6 +195,12 @@ class BoxMonitorNode(Node):
         self.slam_pre_commands = self._parse_pre_commands("slam_pre_commands")
         self.nav2_pre_commands = self._parse_pre_commands("nav2_pre_commands")
         self.explore_pre_commands = self._parse_pre_commands("explore_pre_commands")
+        self.associated_labels = self._parse_label_list(
+            "associated_labels", default=["cup", "bottle"]
+        )
+        self.context_center_tolerance_px = float(
+            self.declare_parameter("context_center_tolerance_px", 120.0).value
+        )
         self.terminal_command_template = self.declare_parameter(
             "terminal_command_template",
             "gnome-terminal --title {name} -- bash -lc {command}",
@@ -192,6 +208,7 @@ class BoxMonitorNode(Node):
 
         self.explore_paused = False
         self.detected_box_positions: List[BoxWorldEstimate] = []
+        self.found_associated_labels: Set[str] = set()
         self.max_detected_boxes = 2
         self.current_pose: Optional[PoseStamped] = None
         self.latest_scan: Optional[LaserScan] = None
@@ -199,7 +216,7 @@ class BoxMonitorNode(Node):
         self.launched_processes: List[Tuple[str, subprocess.Popen]] = []
         self.model = self._load_model()
 
-        self.cmd_vel_pub = self.create_publisher(TwistStamped, self.cmd_vel_topic, 10)
+        self.cmd_vel_pub = self.create_publisher(Twist, self.cmd_vel_topic, 10)
         self.pose_sub = self.create_subscription(PoseStamped, self.pose_topic, self._on_pose, 10)
         self.odom_sub = None
         if self.odom_topic and self.odom_topic != self.pose_topic:
@@ -292,6 +309,24 @@ class BoxMonitorNode(Node):
                     if chunk:
                         commands.append(chunk)
         return commands
+
+    def _parse_label_list(self, param_name: str, default: Optional[List[str]] = None) -> List[str]:
+        raw_value = self.declare_parameter(param_name, default or []).value
+        labels: List[str] = []
+        if isinstance(raw_value, str):
+            for chunk in raw_value.replace(",", " ").split():
+                cleaned = chunk.strip()
+                if cleaned:
+                    labels.append(cleaned)
+        elif isinstance(raw_value, (list, tuple)):
+            for item in raw_value:
+                if isinstance(item, str):
+                    cleaned = item.strip()
+                    if cleaned:
+                        labels.append(cleaned)
+        else:
+            labels.extend(default or [])
+        return labels
 
     def _orchestrate_stack(self) -> None:
         steps = [
@@ -607,10 +642,9 @@ class BoxMonitorNode(Node):
         self.state.on_enter(prev_state)
 
     def _send_cmd_vel(self, linear_x: float, angular_z: float) -> None:
-        msg = TwistStamped()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.twist.linear.x = float(linear_x)
-        msg.twist.angular.z = float(angular_z)
+        msg = Twist()
+        msg.linear.x = float(linear_x)
+        msg.angular.z = float(angular_z)
         self.cmd_vel_pub.publish(msg)
 
     def stop_robot(self) -> None:
@@ -641,6 +675,14 @@ class BoxMonitorNode(Node):
             ) < self.box_duplicate_radius:
                 return
         self.detected_box_positions.append(estimate)
+        # Log when boxes are recorded to provide operator feedback
+        count = len(self.detected_box_positions)
+        if count == 1:
+            self.get_logger().info("first box detected !!!!")
+        else:
+            self.get_logger().info(f"Recorded box #{count}")
+        if estimate.associated_label:
+            self.found_associated_labels.add(estimate.associated_label)
         if len(self.detected_box_positions) > self.max_detected_boxes:
             self.detected_box_positions = self.detected_box_positions[-self.max_detected_boxes :]
 
@@ -681,6 +723,21 @@ class BoxMonitorNode(Node):
 
     def target_detections(self, detections: List[DetectionResult]) -> List[DetectionResult]:
         return [det for det in detections if det.label == self.target_label]
+
+    def match_context_label(
+        self, target: DetectionResult, detections: List[DetectionResult]
+    ) -> Optional[str]:
+        if not self.associated_labels:
+            return None
+        target_center = target.bbox.center()
+        tolerance = self.context_center_tolerance_px
+        for detection in detections:
+            if detection.label not in self.associated_labels:
+                continue
+            ctx_center = detection.bbox.center()
+            if math.hypot(target_center[0] - ctx_center[0], target_center[1] - ctx_center[1]) <= tolerance:
+                return detection.label
+        return None
 
     def _publish_resume(self, reason: Optional[str] = None) -> None:
         msg = Bool()
@@ -780,7 +837,6 @@ class ExploreState(RobotState):
     def on_enter(self, previous: Optional[RobotState]) -> None:
         super().on_enter(previous)
         self.consecutive_frames = 0
-        self.node.stop_robot()
         self.node._publish_resume("exploration active")
 
     def handle(
@@ -792,10 +848,23 @@ class ExploreState(RobotState):
         target_detections = self.node.target_detections(detections)
         if target_detections:
             best_detection = max(target_detections, key=lambda det: det.confidence)
+            context_label = self.node.match_context_label(best_detection, detections)
+            if context_label is None:
+                self.node.get_logger().debug(
+                    "Box detected without associated label in vicinity; continuing exploration"
+                )
+                self.consecutive_frames = 0
+                return None
+            if context_label in self.node.found_associated_labels:
+                self.node.get_logger().info(
+                    f"Skipping box because associated label '{context_label}' already recorded"
+                )
+                self.consecutive_frames = 0
+                return None
             self.consecutive_frames += 1
             if self.consecutive_frames >= self.node.detection_frames_required:
                 if self.node.is_pose_far_from_known_boxes(self.node.box_duplicate_radius):
-                    return ApproachBoxState(self.node, best_detection)
+                    return ApproachBoxState(self.node, best_detection, context_label)
                 else:
                     self.node.get_logger().debug(
                         "Ignoring detection near previously estimated box position"
@@ -806,10 +875,17 @@ class ExploreState(RobotState):
 
 
 class ApproachBoxState(RobotState):
-    def __init__(self, node: BoxMonitorNode, initial_detection: DetectionResult) -> None:
+    def __init__(
+        self,
+        node: BoxMonitorNode,
+        initial_detection: DetectionResult,
+        associated_label: Optional[str],
+    ) -> None:
         super().__init__(node)
         self.last_detection = initial_detection
         self.last_detection_time = node.get_clock().now().nanoseconds / 1e9
+        self.frames_with_detection = 0
+        self.associated_label = associated_label
 
     @property
     def name(self) -> str:
@@ -817,6 +893,7 @@ class ApproachBoxState(RobotState):
 
     def on_enter(self, previous: Optional[RobotState]) -> None:
         super().on_enter(previous)
+        self.frames_with_detection = 0
         self.node._publish_pause("approaching detected box")
 
     def handle(
@@ -829,12 +906,25 @@ class ApproachBoxState(RobotState):
         if target is not None:
             self.last_detection = target
             self.last_detection_time = timestamp
+            context_label = self.node.match_context_label(target, detections)
+            if context_label is not None:
+                self.associated_label = context_label
+            self.frames_with_detection += 1
+            if self.frames_with_detection == 1:
+                self.node.get_logger().info("Target box locked; stopping to record")
             self._drive_towards_target(frame, target)
             if self._is_close_enough(frame, target):
                 self.node.stop_robot()
-                return EstimateBoxPositionState(self.node)
+                return EstimateBoxPositionState(self.node, self.associated_label)
+            if self.frames_with_detection >= self.node.approach_detection_frames:
+                self.node.get_logger().info(
+                    "Sustained detection reached; recording box without getting closer"
+                )
+                self.node.stop_robot()
+                return EstimateBoxPositionState(self.node, self.associated_label)
             return None
 
+        self.frames_with_detection = 0
         if timestamp - self.last_detection_time > self.node.approach_lost_timeout:
             self.node.stop_robot()
             self.node._publish_resume("box lost; resuming exploration")
@@ -891,11 +981,12 @@ class ApproachBoxState(RobotState):
 
 
 class EstimateBoxPositionState(RobotState):
-    def __init__(self, node: BoxMonitorNode) -> None:
+    def __init__(self, node: BoxMonitorNode, associated_label: Optional[str]) -> None:
         super().__init__(node)
         self.entry_time = node.get_clock().now().nanoseconds / 1e9
         self.estimate_attempted = False
         self.timeout = self.entry_time + node.estimate_wait_seconds + 2.0
+        self.associated_label = associated_label
 
     @property
     def name(self) -> str:
@@ -930,6 +1021,7 @@ class EstimateBoxPositionState(RobotState):
                 )
                 return None
             self.estimate_attempted = True
+            estimate.associated_label = self.associated_label
             self.node.record_box_estimate(estimate)
             if len(self.node.detected_box_positions) >= self.node.max_detected_boxes:
                 return CompleteState(self.node)
