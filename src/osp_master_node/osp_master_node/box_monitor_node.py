@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import math
 import os
+import shlex
 import signal
 import subprocess
 import time
@@ -150,6 +151,44 @@ class BoxMonitorNode(Node):
         self.scan_topic = self.declare_parameter("scan_topic", "/scan").value
         self.odom_topic = self.declare_parameter("odometry_topic", "/odom").value
         self.sensor_qos = QoSPresetProfiles.SENSOR_DATA.value
+        self.launch_in_terminals = bool(
+            self.declare_parameter("launch_in_terminals", True).value
+        )
+        self.launch_working_directory = self.declare_parameter(
+            "launch_working_directory",
+            "",
+        ).value
+        self.slam_working_directory = self.declare_parameter(
+            "slam_working_directory",
+            "",
+        ).value
+        self.nav2_working_directory = self.declare_parameter(
+            "nav2_working_directory",
+            "",
+        ).value
+        self.explore_working_directory = self.declare_parameter(
+            "explore_working_directory",
+            "",
+        ).value
+        self.slam_setup_script_path = self.declare_parameter(
+            "slam_setup_script_path",
+            "",
+        ).value
+        self.nav2_setup_script_path = self.declare_parameter(
+            "nav2_setup_script_path",
+            "",
+        ).value
+        self.explore_setup_script_path = self.declare_parameter(
+            "explore_setup_script_path",
+            "",
+        ).value
+        self.slam_pre_commands = self._parse_pre_commands("slam_pre_commands")
+        self.nav2_pre_commands = self._parse_pre_commands("nav2_pre_commands")
+        self.explore_pre_commands = self._parse_pre_commands("explore_pre_commands")
+        self.terminal_command_template = self.declare_parameter(
+            "terminal_command_template",
+            "gnome-terminal --title {name} -- bash -lc {command}",
+        ).value
 
         self.explore_paused = False
         self.detected_box_positions: List[BoxWorldEstimate] = []
@@ -238,34 +277,72 @@ class BoxMonitorNode(Node):
             return "cpu"
         return requested_device
 
+    def _parse_pre_commands(self, param_name: str) -> List[str]:
+        value = self.declare_parameter(param_name, "").value
+        commands: List[str] = []
+        if isinstance(value, str):
+            for chunk in value.split("&&"):
+                chunk = chunk.strip()
+                if chunk:
+                    commands.append(chunk)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, str):
+                    chunk = item.strip()
+                    if chunk:
+                        commands.append(chunk)
+        return commands
+
     def _orchestrate_stack(self) -> None:
         steps = [
-            (
-                "SLAM",
-                self.slam_launch_cmd,
-                self.slam_wait_topic,
-                self.slam_wait_timeout,
-            ),
-            (
-                "Nav2",
-                self.nav2_launch_cmd,
-                self.nav2_wait_topic,
-                self.nav2_wait_timeout,
-            ),
-            (
-                "Explore Lite",
-                self.explore_launch_cmd,
-                self.explore_wait_topic,
-                self.explore_wait_timeout,
-            ),
+            {
+                "name": "SLAM",
+                "command": self.slam_launch_cmd,
+                "wait_topic": self.slam_wait_topic,
+                "timeout": self.slam_wait_timeout,
+                "working_dir": self.slam_working_directory,
+                "setup_script": self.slam_setup_script_path,
+                "pre_commands": self.slam_pre_commands,
+            },
+            {
+                "name": "Nav2",
+                "command": self.nav2_launch_cmd,
+                "wait_topic": self.nav2_wait_topic,
+                "timeout": self.nav2_wait_timeout,
+                "working_dir": self.nav2_working_directory,
+                "setup_script": self.nav2_setup_script_path,
+                "pre_commands": self.nav2_pre_commands,
+            },
+            {
+                "name": "Explore Lite",
+                "command": self.explore_launch_cmd,
+                "wait_topic": self.explore_wait_topic,
+                "timeout": self.explore_wait_timeout,
+                "working_dir": self.explore_working_directory,
+                "setup_script": self.explore_setup_script_path,
+                "pre_commands": self.explore_pre_commands,
+            },
         ]
 
-        for name, command, wait_topic, timeout in steps:
+        for step in steps:
+            name = step["name"]
+            command = step["command"]
+            wait_topic = step["wait_topic"]
+            timeout = step["timeout"]
+            working_dir = step.get("working_dir")
+            setup_script = step.get("setup_script")
+            pre_commands = step.get("pre_commands")
             if not command:
                 self.get_logger().info(f"Skipping {name} launch because command is empty")
                 continue
             self.get_logger().info(f"Launching {name}: {command}")
-            process = self._spawn_process(name, command)
+            process = self._spawn_process(
+                name,
+                command,
+                working_directory=working_dir,
+                setup_script=setup_script,
+                pre_commands=pre_commands,
+            )
             if process is None:
                 self.get_logger().error(f"Failed to launch {name}; continuing")
                 continue
@@ -280,11 +357,65 @@ class BoxMonitorNode(Node):
         # ensure explore_lite starts moving once orchestration finishes
         self._publish_resume("orchestrated startup")
 
-    def _spawn_process(self, name: str, command: str) -> Optional[subprocess.Popen]:
+    def _prepare_launch_command(
+        self,
+        command: str,
+        working_directory: Optional[str] = None,
+        setup_script: Optional[str] = None,
+        pre_commands: Optional[List[str]] = None,
+    ) -> str:
+        parts: List[str] = []
+        target_dir = working_directory or self.launch_working_directory
+        if target_dir:
+            parts.append(f"cd {shlex.quote(target_dir)}")
+
+        script_path = setup_script if setup_script is not None else self.setup_script_path
+        if script_path:
+            effective_path = script_path
+            if not os.path.isabs(effective_path) and target_dir:
+                effective_path = os.path.join(target_dir, effective_path)
+            parts.append(f"source {shlex.quote(effective_path)}")
+
+        if pre_commands:
+            parts.extend(pre_commands)
+
+        parts.append(command)
+        return " && ".join(parts)
+
+    def _build_launch_shell(self, base_command: str) -> str:
+        return f"bash -lc {shlex.quote(base_command)}"
+
+    def _build_terminal_command(self, name: str, base_command: str) -> str:
+        title = shlex.quote(name)
+        command_with_shell = shlex.quote(f"{base_command}; exec bash")
+        template = self.terminal_command_template
+        if "{name}" not in template or "{command}" not in template:
+            self.get_logger().warning(
+                "terminal_command_template must contain {name} and {command}; falling back to defaults"
+            )
+            template = "gnome-terminal --title {name} -- bash -lc {command}"
+        return template.format(name=title, command=command_with_shell)
+
+    def _spawn_process(
+        self,
+        name: str,
+        command: str,
+        working_directory: Optional[str] = None,
+        setup_script: Optional[str] = None,
+        pre_commands: Optional[List[str]] = None,
+    ) -> Optional[subprocess.Popen]:
         env = os.environ.copy()
-        full_command = command
-        if self.setup_script_path:
-            full_command = f"bash -lc 'source {self.setup_script_path} && {command}'"
+        base_command = self._prepare_launch_command(
+            command,
+            working_directory=working_directory,
+            setup_script=setup_script,
+            pre_commands=pre_commands,
+        )
+        self.get_logger().info(f"[{name}] Prepared launch command: {base_command}")
+        if self.launch_in_terminals:
+            full_command = self._build_terminal_command(name, base_command)
+        else:
+            full_command = self._build_launch_shell(base_command)
         try:
             process = subprocess.Popen(
                 full_command,
@@ -292,6 +423,11 @@ class BoxMonitorNode(Node):
                 env=env,
                 preexec_fn=os.setsid,
             )
+        except FileNotFoundError as exc:
+            self.get_logger().error(
+                f"Terminal command not found while launching {name}: {exc}"
+            )
+            return None
         except Exception as exc:
             self.get_logger().error(f"Failed to spawn {name} process: {exc}")
             return None
