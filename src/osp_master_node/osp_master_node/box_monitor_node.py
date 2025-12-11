@@ -1,29 +1,50 @@
-"""ROS 2 node to visualize YOLO detections and control explore_lite."""
+"""ROS 2 node to visualize YOLO detections and control explore_lite.
+# ToDo
+# 박스 탐지시 무지성 박치기 방지 로직 추가
+    # 아이디어 1) 현재 로봇 위치를 box1_x_min/max , box1_y_min/max 저장해두고 일정 범주 값 안에 있으면 같은 박스로 처리
+    # 아이디어 2) explore_resume topic을 플래그로 사용하여 박스 접근시 and 조건으로 걸면
+        if true ) 자율 탐색 중 박스 발견한 케이스
+        else ) 박스 접근 중 박스 재탐지 케이스니 box 접근 해제
+# cup, bottle 탐지 시 사진 찍는 로직 추가
+    # 아이디어 1) handle은 spin으로 계속 호출되니 분기 하나 추가하여 설정
+# fusion 하고 x,y 좌표 받아서 새로운 박스인지 확인하는 로직 추가
+    # 성준이 화이팅
+    # 얘도 x,y 받아서 radius or 오차 보정할 임의의 값으로 x,y min,x 정해서 주변부 재탐지 방지
+
+
+"""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-import math
 import os
 import shlex
 import signal
 import subprocess
 import time
-from typing import List, Optional, Set, Tuple
+from datetime import datetime
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSPresetProfiles
-from geometry_msgs.msg import PoseStamped, Twist
-from nav_msgs.msg import Odometry
-from sensor_msgs.msg import CompressedImage, LaserScan
+import rclpy.duration
+from cv_bridge import CvBridge
+from geometry_msgs.msg import Twist, TwistStamped
 from std_msgs.msg import Bool
-import torch
-from ultralytics import YOLO
+from sensor_msgs.msg import CameraInfo, Image
+from yolo_msgs.msg import DetectionArray
+from obstacle_detector.msg import Obstacles, CircleObstacle
 
- 
+# pkg for search algorithm
+import math
+from rclpy.action import ActionClient
+from geometry_msgs.msg import PoseStamped, Quaternion, PoseArray, Pose, Point
+from nav2_msgs.action import NavigateToPose
+from visualization_msgs.msg import Marker, MarkerArray
+from tf2_ros import Buffer, TransformListener
 
 
 @dataclass
@@ -40,6 +61,9 @@ class BoundingBoxPixels:
             (self.x_min + self.x_max) / 2.0,
             (self.y_min + self.y_max) / 2.0,
         )
+
+    def area(self) -> float:
+        return max(0, self.x_max - self.x_min) * max(0, self.y_max - self.y_min)
 
     @classmethod
     def from_xyxy(
@@ -58,20 +82,34 @@ class BoundingBoxPixels:
 
         return cls(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max)
 
+    @classmethod
+    def from_center_size(
+        cls,
+        center_x: float,
+        center_y: float,
+        size_x: float,
+        size_y: float,
+        frame_width: int,
+        frame_height: int,
+    ) -> Optional["BoundingBoxPixels"]:
+        if frame_width <= 0 or frame_height <= 0:
+            return None
+        half_w = max(0.0, size_x / 2.0)
+        half_h = max(0.0, size_y / 2.0)
+        x_min = int(max(0, min(frame_width - 1, round(center_x - half_w))))
+        x_max = int(max(0, min(frame_width - 1, round(center_x + half_w))))
+        y_min = int(max(0, min(frame_height - 1, round(center_y - half_h))))
+        y_max = int(max(0, min(frame_height - 1, round(center_y + half_h))))
+        if x_max <= x_min or y_max <= y_min:
+            return None
+        return cls(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max)
+
 
 @dataclass
 class DetectionResult:
     bbox: BoundingBoxPixels
     label: str
     confidence: float
-
-
-@dataclass
-class BoxWorldEstimate:
-    position: Tuple[float, float]
-    range_m: float
-    timestamp: float
-    associated_label: Optional[str] = None
 
 
 class BoxMonitorNode(Node):
@@ -82,67 +120,35 @@ class BoxMonitorNode(Node):
 
         if not self.has_parameter("use_sim_time"):
             self.declare_parameter("use_sim_time", False)
-        self.image_topic = self.declare_parameter(
-            "image_topic", "/oakd/rgb/preview/image_raw/compressed"
-        ).value
         self.resume_topic = self.declare_parameter(
             "resume_topic", "/explore/resume"
         ).value
+        self.detections_topic = self.declare_parameter(
+            "detections_topic", "/yolo/detections"
+        ).value
         self.target_label = self.declare_parameter("target_label", "box").value
-        self.model_path = self.declare_parameter("model_path", "yolov8m.pt").value
-        requested_device = self.declare_parameter("device", "cuda:0").value
-        self.device = self._select_device(requested_device)
-        self.confidence_threshold = float(
-            self.declare_parameter("confidence_threshold", 0.8).value
+        
+        self.image_width_px = 0
+        self.image_height_px = 0
+        self.camera_info_received = False
+        self.create_subscription(
+            CameraInfo,
+            '/oakd/rgb/preview/camera_info',
+            self.camera_info_callback,
+            10
         )
-        self.imgsz = int(self.declare_parameter("imgsz", 640).value)
-        self.window_width = int(self.declare_parameter("window_width", 960).value)
-        self.window_height = int(self.declare_parameter("window_height", 720).value)
+
         self.detection_frames_required = int(
             self.declare_parameter("consecutive_frames", 10).value
         )
-        self.show_window = bool(self.declare_parameter("show_window", True).value)
-        self.window_name = self.declare_parameter(
-            "window_name", "YOLO Detections"
-        ).value
-        self.manage_stack = bool(self.declare_parameter("manage_stack", True).value)
-        self.setup_script_path = self.declare_parameter("setup_script_path", "").value
-        self.slam_launch_cmd = self.declare_parameter(
-            "slam_launch_cmd", "ros2 launch turtlebot4_navigation slam.launch.py"
-        ).value
-        self.slam_wait_topic = self.declare_parameter("slam_wait_topic", "/map").value
-        self.slam_wait_timeout = float(
-            self.declare_parameter("slam_wait_timeout", 60.0).value
-        )
-        self.nav2_launch_cmd = self.declare_parameter(
-            "nav2_launch_cmd", "ros2 launch turtlebot4_navigation nav2.launch.py"
-        ).value
-        self.nav2_wait_topic = self.declare_parameter(
-            "nav2_wait_topic", "/navigate_to_pose/_action/status"
-        ).value
-        self.nav2_wait_timeout = float(
-            self.declare_parameter("nav2_wait_timeout", 60.0).value
-        )
-        self.explore_launch_cmd = self.declare_parameter(
-            "explore_launch_cmd", "ros2 launch explore_lite explore.launch.py"
-        ).value
-        self.explore_wait_topic = self.declare_parameter(
-            "explore_wait_topic", self.resume_topic
-        ).value
-        self.explore_wait_timeout = float(
-            self.declare_parameter("explore_wait_timeout", 60.0).value
-        )
-        self.launch_poll_period = float(
-            self.declare_parameter("launch_poll_period", 0.5).value
-        )
         self.box_fill_ratio_threshold = float(
-            self.declare_parameter("box_fill_ratio_threshold", 0.4).value
+            self.declare_parameter("box_fill_ratio_threshold", 0.1).value
         )
-        self.box_duplicate_radius = float(
-            self.declare_parameter("box_duplicate_radius_m", 1.0).value
+        self.min_fill_ratio_to_track = float(
+            self.declare_parameter("min_fill_ratio_to_track", 0.05).value
         )
         self.approach_linear_speed = float(
-            self.declare_parameter("approach_linear_speed", 0.2).value
+            self.declare_parameter("approach_linear_speed", 0.23).value
         )
         self.approach_angular_gain = float(
             self.declare_parameter("approach_angular_gain", 1.5).value
@@ -153,92 +159,251 @@ class BoxMonitorNode(Node):
         self.approach_detection_frames = int(
             self.declare_parameter("approach_detection_frames", 5).value
         )
-        self.estimate_wait_seconds = float(
-            self.declare_parameter("estimate_wait_seconds", 5.0).value
-        )
         self.cmd_vel_topic = self.declare_parameter("cmd_vel_topic", "/cmd_vel").value
-        self.pose_topic = self.declare_parameter("pose_topic", "/slam_out_pose").value
-        self.scan_topic = self.declare_parameter("scan_topic", "/scan").value
-        self.odom_topic = self.declare_parameter("odometry_topic", "/odom").value
+        # [DISABLED] 다른 노드 자동 실행 비활성화 - box_monitor_node만 단독 실행
+        # 원래 기본값: True → False로 변경
+        self.manage_stack = bool(self.declare_parameter("manage_stack", False).value)
+        self.setup_script_path = self.declare_parameter("setup_script_path", "/home/mair/ros2_yolo_ws/install/setup.bash").value
         self.sensor_qos = QoSPresetProfiles.SENSOR_DATA.value
-        self.launch_in_terminals = bool(
-            self.declare_parameter("launch_in_terminals", True).value
-        )
-        self.launch_working_directory = self.declare_parameter(
-            "launch_working_directory",
-            "",
-        ).value
-        self.slam_working_directory = self.declare_parameter(
-            "slam_working_directory",
-            "",
-        ).value
-        self.nav2_working_directory = self.declare_parameter(
-            "nav2_working_directory",
-            "",
-        ).value
-        self.explore_working_directory = self.declare_parameter(
-            "explore_working_directory",
-            "",
-        ).value
-        self.slam_setup_script_path = self.declare_parameter(
-            "slam_setup_script_path",
-            "",
-        ).value
-        self.nav2_setup_script_path = self.declare_parameter(
-            "nav2_setup_script_path",
-            "",
-        ).value
-        self.explore_setup_script_path = self.declare_parameter(
-            "explore_setup_script_path",
-            "",
-        ).value
-        self.slam_pre_commands = self._parse_pre_commands("slam_pre_commands")
-        self.nav2_pre_commands = self._parse_pre_commands("nav2_pre_commands")
-        self.explore_pre_commands = self._parse_pre_commands("explore_pre_commands")
-        self.associated_labels = self._parse_label_list(
-            "associated_labels", default=["cup", "bottle"]
-        )
-        self.context_center_tolerance_px = float(
-            self.declare_parameter("context_center_tolerance_px", 120.0).value
-        )
-        self.terminal_command_template = self.declare_parameter(
-            "terminal_command_template",
-            "gnome-terminal --title {name} -- bash -lc {command}",
-        ).value
+# launch 관련 파라미터 선언 시작
+        # self.slam_launch_cmd = self.declare_parameter(
+        #     "slam_launch_cmd", "ros2 launch turtlebot4_navigation slam.launch.py"
+        # ).value
+        # self.slam_wait_topic = self.declare_parameter("slam_wait_topic", "/map").value
+        # self.slam_wait_timeout = float(
+        #     self.declare_parameter("slam_wait_timeout", 60.0).value
+        # )
+        # self.nav2_launch_cmd = self.declare_parameter(
+        #     "nav2_launch_cmd", "ros2 launch turtlebot4_navigation nav2.launch.py"
+        # ).value
+        # self.nav2_wait_topic = self.declare_parameter(
+        #     "nav2_wait_topic", "/navigate_to_pose/_action/status"
+        # ).value
+        # self.nav2_wait_timeout = float(
+        #     self.declare_parameter("nav2_wait_timeout", 60.0).value
+        # )
+        # self.explore_launch_cmd = self.declare_parameter(
+        #     "explore_launch_cmd", "ros2 launch explore_lite explore.launch.py"
+        # ).value
+        # self.explore_wait_topic = self.declare_parameter(
+        #     "explore_wait_topic", self.resume_topic
+        # ).value
+        # self.explore_wait_timeout = float(
+        #     # Edited by asher to increase timeout for explore launch from 60 to 120
+        #     self.declare_parameter("explore_wait_timeout", 120.0).value
+        # )
+        # self.yolo_launch_cmd = self.declare_parameter("yolo_launch_cmd", "ros2 launch yolo_bringup yolo.launch.py").value
+        # self.yolo_wait_topic = self.declare_parameter(
+        #     "yolo_wait_topic", self.detections_topic
+        # ).value
+        # self.yolo_wait_timeout = float(
+        #     self.declare_parameter("yolo_wait_timeout", 30.0).value
+        # )
+        # self.launch_poll_period = float(
+        #     self.declare_parameter("launch_poll_period", 0.5).value
+        # )
+        # self.sensor_qos = QoSPresetProfiles.SENSOR_DATA.value
+        # self.launch_in_terminals = bool(
+        #     self.declare_parameter("launch_in_terminals", True).value
+        # )
+        # self.launch_working_directory = self.declare_parameter(
+        #     "launch_working_directory",
+        #     "/home/mair/ros2_yolo_ws",
+        # ).value
+        # self.launch_visualizer = bool(
+        #     self.declare_parameter("launch_visualizer", True).value
+        # )
+        # self.launch_obstacle_detector = bool(
+        #     self.declare_parameter("launch_obstacle_detector", True).value
+        # )
+        # self.launch_fusion_node = bool(
+        #     self.declare_parameter("launch_fusion_node", True).value
+        # )
+        # self.slam_working_directory = self.declare_parameter(
+        #     "slam_working_directory",
+        #     "/home/mair/ros2_yolo_ws",
+        # ).value
+        # self.nav2_working_directory = self.declare_parameter(
+        #     "nav2_working_directory",
+        #     "/home/mair/ros2_yolo_ws",
+        # ).value
+        # self.explore_working_directory = self.declare_parameter(
+        #     "explore_working_directory",
+        #     "/home/mair/explore_lite",
+        # ).value
+        # self.yolo_working_directory = self.declare_parameter(
+        #     "yolo_working_directory",
+        #     "/home/mair/ros2_yolo_ws/src/yolo_ros",
+        # ).value
+        # self.visualizer_launch_cmd = self.declare_parameter(
+        #     "visualizer_launch_cmd",
+        #     "ros2 run rqt_image_view rqt_image_view /yolo/dbg_image",
+        # ).value
+        # self.obstacle_launch_cmd = self.declare_parameter(
+        #     "obstacle_launch_cmd",
+        #     "ros2 launch obstacles_detector obstacle_extractor.launch.py",
+        # ).value
+        # self.obstacle_wait_topic = self.declare_parameter(
+        #     "obstacle_wait_topic",
+        #     "",
+        # ).value
+        # self.obstacle_wait_timeout = float(
+        #     self.declare_parameter("obstacle_wait_timeout", 30.0).value
+        # )
+        # self.obstacle_working_directory = self.declare_parameter(
+        #     "obstacle_working_directory",
+        #     self.launch_working_directory,
+        # ).value
+        # self.obstacle_setup_script_path = self.declare_parameter(
+        #     "obstacle_setup_script_path",
+        #     self.setup_script_path,
+        # ).value
+        # self.fusion_launch_cmd = self.declare_parameter(
+        #     "fusion_launch_cmd",
+        #     "ros2 run cam_lidar_fusion fusion_node",
+        # ).value
+        # self.fusion_wait_topic = self.declare_parameter(
+        #     "fusion_wait_topic",
+        #     "",
+        # ).value
+        # self.fusion_wait_timeout = float(
+        #     self.declare_parameter("fusion_wait_timeout", 30.0).value
+        # )
+        # self.fusion_working_directory = self.declare_parameter(
+        #     "fusion_working_directory",
+        #     self.launch_working_directory,
+        # ).value
+        # self.fusion_setup_script_path = self.declare_parameter(
+        #     "fusion_setup_script_path",
+        #     self.setup_script_path,
+        # ).value
+        # self.slam_setup_script_path = self.declare_parameter(
+        #     "slam_setup_script_path",
+        #     self.setup_script_path,
+        # ).value
+        # self.nav2_setup_script_path = self.declare_parameter(
+        #     "nav2_setup_script_path",
+        #     self.setup_script_path,
+        # ).value
+        # self.explore_setup_script_path = self.declare_parameter(
+        #     "explore_setup_script_path",
+        #     "install/setup.bash",
+        # ).value
+        # self.yolo_setup_script_path = self.declare_parameter(
+        #     "yolo_setup_script_path",
+        #     self.setup_script_path,
+        # ).value
+        # self.visualizer_wait_topic = self.declare_parameter(
+        #     "visualizer_wait_topic",
+        #     "",
+        # ).value
+        # self.visualizer_wait_timeout = float(
+        #     self.declare_parameter("visualizer_wait_timeout", 10.0).value
+        # )
+        # self.visualizer_working_directory = self.declare_parameter(
+        #     "visualizer_working_directory",
+        #     self.launch_working_directory,
+        # ).value
+        # self.visualizer_setup_script_path = self.declare_parameter(
+        #     "visualizer_setup_script_path",
+        #     self.setup_script_path,
+        # ).value
+        # self.slam_pre_commands = self._parse_pre_commands("slam_pre_commands")
+        # self.nav2_pre_commands = self._parse_pre_commands("nav2_pre_commands")
+        # self.explore_pre_commands = self._parse_pre_commands("explore_pre_commands")
+        # self.yolo_pre_commands = self._parse_pre_commands("yolo_pre_commands")
+        # self.obstacle_pre_commands = self._parse_pre_commands(
+        #     "obstacle_pre_commands"
+        # )
+        # self.fusion_pre_commands = self._parse_pre_commands("fusion_pre_commands")
+        # self.visualizer_pre_commands = self._parse_pre_commands(
+        #     "visualizer_pre_commands"
+        # )
+        # self.terminal_command_template = self.declare_parameter(
+        #     "terminal_command_template",
+        #     "gnome-terminal --title {name} -- bash -lc {command}",
+        # ).value
 
-        self.explore_paused = False
-        self.detected_box_positions: List[BoxWorldEstimate] = []
-        self.found_associated_labels: Set[str] = set()
-        self.max_detected_boxes = 2
-        self.current_pose: Optional[PoseStamped] = None
-        self.latest_scan: Optional[LaserScan] = None
-        self.last_resume_command: Optional[bool] = None
+        # self.explore_paused = False
+        # self.last_resume_command: Optional[bool] = None
+        # self.launched_processes: List[Tuple[str, subprocess.Popen]] = []
+# launch 관련 파라미터 선언 끝
+        
+        # Box detection and fusion tracking
+        self.detected_boxes: List[CircleObstacle] = []
+        self.box_poses: List[Tuple[float, float]] = []
+        self.margin = 0.5  # meters - threshold for considering boxes as duplicates
+        self.latest_fusion_circle: Optional[CircleObstacle] = None  # Most recent fusion result
+        self.inspected_box_count = 0  # 8방 탐색 완료한 박스 개수
+        self.required_box_count = 2  # 미션 완료에 필요한 박스 개수
+        
+        # 저장된 박스 근처에서 감지 무시를 위한 거리 임계값
+        self.ignore_near_saved_box_distance = float(
+            self.declare_parameter("ignore_near_saved_box_distance", 2.0).value
+        )
+        
         self.launched_processes: List[Tuple[str, subprocess.Popen]] = []
-        self.model = self._load_model()
+        
+        # TF2 for robot position
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        
+        # 8-direction inspection parameters
+        # 0.35 -> 0.2
 
-        self.cmd_vel_pub = self.create_publisher(Twist, self.cmd_vel_topic, 10)
-        self.pose_sub = self.create_subscription(PoseStamped, self.pose_topic, self._on_pose, 10)
-        self.odom_sub = None
-        if self.odom_topic and self.odom_topic != self.pose_topic:
-            self.odom_sub = self.create_subscription(
-                Odometry,
-                self.odom_topic,
-                self._on_odom,
-                10,
-            )
-        self.scan_sub = self.create_subscription(
-            LaserScan,
-            self.scan_topic,
-            self._on_scan,
+        self.inspection_margin = float(
+            self.declare_parameter("inspection_margin", 0.5).value
+        )
+        self.default_box_radius = float(
+            self.declare_parameter("default_box_radius", 0.3).value
+        )
+        self.navigate_action_name = self.declare_parameter(
+            "navigate_action_name", "navigate_to_pose"
+        ).value
+        self.nav_server_wait_timeout = float(
+            self.declare_parameter("nav_server_wait_timeout", 5.0).value
+        )
+        self.navigation_timeout = float(
+            self.declare_parameter("navigation_timeout", 45.0).value
+        )
+        
+        # Nav2 action client for 8-direction inspection
+        self.nav_client = ActionClient(self, NavigateToPose, self.navigate_action_name)
+        
+        # Publishers for inspection visualization
+        self.inspection_pose_pub = self.create_publisher(
+            PoseArray, "/box_inspection_poses", 10
+        )
+        self.inspection_marker_pub = self.create_publisher(
+            MarkerArray, "/box_inspection_markers", 10
+        )
+
+        # Image saving for cup/bottle detection during inspection
+        self.cv_bridge = CvBridge()
+        self.save_image_flag = False
+        self.save_image_label = ""
+        self.image_save_dir = self.declare_parameter(
+            "image_save_dir", os.path.expanduser("~/ros2_yolo_ws/saved_detection_images")
+        ).value
+        os.makedirs(self.image_save_dir, exist_ok=True)
+        
+        self.debug_image_sub = self.create_subscription(
+            Image,
+            '/yolo/dbg_image',
+            self._on_debug_image,
             self.sensor_qos,
         )
 
-        self.image_sub = self.create_subscription(
-            CompressedImage,
-            self.image_topic,
-            self._on_image,
-            self.sensor_qos,
+        # Subscribe to fusion output. fusion_node currently publishes an Obstacles
+        # message containing one or more CircleObstacle entries in `circles`.
+        # Subscribe to the wrapper type and extract the latest circle in the callback.
+        self.fusion_obstacle_seb = self.create_subscription(
+            Obstacles,
+            '/box_world_pose',
+            self.fusion_callback,
+            10
         )
+        self.cmd_vel_pub = self.create_publisher(TwistStamped, self.cmd_vel_topic, 10)
         self.resume_pub = self.create_publisher(Bool, self.resume_topic, 10)
         self.resume_sub = self.create_subscription(
             Bool,
@@ -246,90 +411,58 @@ class BoxMonitorNode(Node):
             self._on_resume_topic,
             10,
         )
+        self.detections_sub = self.create_subscription(
+            DetectionArray,
+            self.detections_topic,
+            self._on_detection_array,
+            self.sensor_qos,
+        )
 
         self.state: Optional["RobotState"] = None
         self._transition_to(ExploreState(self))
 
-        if self.manage_stack:
-            self._orchestrate_stack()
+        # Periodic state tick to allow states to progress even when
+        # YOLO detection messages are sparse. This ensures InspectBoxState
+        # sees navigation result changes and timeouts without depending
+        # solely on incoming DetectionArray messages.
+        self._state_timer = self.create_timer(0.5, self._state_tick)
 
-        if self.window_width <= 0 or self.window_height <= 0:
-            self.get_logger().warning(
-                f"Invalid window dimensions ({self.window_width} x {self.window_height}). "
-                "Falling back to 960x720."
-            )
-            self.window_width, self.window_height = 960, 720
-
-        if self.show_window:
-            try:
-                cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
-                cv2.resizeWindow(self.window_name, self.window_width, self.window_height)
-            except cv2.error as exc:
-                self.get_logger().warning(
-                    f"Failed to create OpenCV window: {exc}. Set show_window:=False in headless environments."
-                )
-                self.show_window = False
+        # if self.manage_stack:
+        #     self._orchestrate_stack()
 
         self.get_logger().info(
-            f"box_monitor node started. Target label '{self.target_label}', "
-            f"threshold={self.detection_frames_required} frames, model={self.model_path}",
+            "box_monitor node started. Waiting for detections to trigger ApproachBox state",
         )
 
-    def _load_model(self) -> YOLO:
-        try:
-            model = YOLO(self.model_path)
-            self.get_logger().info(f"Loaded Ultralytics model: {self.model_path}")
-            return model
-        except Exception as exc:
-            self.get_logger().fatal(
-                f"Failed to load Ultralytics model '{self.model_path}': {exc}"
-            )
-            raise
-
-    def _select_device(self, requested_device: str) -> str:
-        if requested_device.lower().startswith("cuda") and not torch.cuda.is_available():
-            self.get_logger().warning(
-                f"Requested GPU device '{requested_device}' but CUDA is not available. Falling back to CPU."
-            )
-            return "cpu"
-        return requested_device
-
-    def _parse_pre_commands(self, param_name: str) -> List[str]:
-        value = self.declare_parameter(param_name, "").value
-        commands: List[str] = []
-        if isinstance(value, str):
-            for chunk in value.split("&&"):
-                chunk = chunk.strip()
-                if chunk:
-                    commands.append(chunk)
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                if isinstance(item, str):
-                    chunk = item.strip()
-                    if chunk:
-                        commands.append(chunk)
-        return commands
-
-    def _parse_label_list(self, param_name: str, default: Optional[List[str]] = None) -> List[str]:
-        raw_value = self.declare_parameter(param_name, default or []).value
-        labels: List[str] = []
-        if isinstance(raw_value, str):
-            for chunk in raw_value.replace(",", " ").split():
-                cleaned = chunk.strip()
-                if cleaned:
-                    labels.append(cleaned)
-        elif isinstance(raw_value, (list, tuple)):
-            for item in raw_value:
-                if isinstance(item, str):
-                    cleaned = item.strip()
-                    if cleaned:
-                        labels.append(cleaned)
-        else:
-            labels.extend(default or [])
-        return labels
+# launch 관련 메소드 시작
+    # def _parse_pre_commands(self, param_name: str) -> List[str]:
+    #     value = self.declare_parameter(param_name, "").value
+    #     commands: List[str] = []
+    #     if isinstance(value, str):
+    #         for chunk in value.split("&&"):
+    #             chunk = chunk.strip()
+    #             if chunk:
+    #                 commands.append(chunk)
+    #     elif isinstance(value, (list, tuple)):
+    #         for item in value:
+    #             if isinstance(item, str):
+    #                 chunk = item.strip()
+    #             if chunk:
+    #                 commands.append(chunk)
+    #     return commands
+# launch 관련 메소드 끝
 
     def _orchestrate_stack(self) -> None:
         steps = [
+            {
+                "name": "YOLO",
+                "command": self.yolo_launch_cmd,
+                "wait_topic": self.yolo_wait_topic,
+                "timeout": self.yolo_wait_timeout,
+                "working_dir": self.yolo_working_directory,
+                "setup_script": self.yolo_setup_script_path,
+                "pre_commands": self.yolo_pre_commands,
+            },
             {
                 "name": "SLAM",
                 "command": self.slam_launch_cmd,
@@ -358,6 +491,45 @@ class BoxMonitorNode(Node):
                 "pre_commands": self.explore_pre_commands,
             },
         ]
+
+        if self.launch_obstacle_detector and self.obstacle_launch_cmd:
+            steps.append(
+                {
+                    "name": "Obstacle Detector",
+                    "command": self.obstacle_launch_cmd,
+                    "wait_topic": self.obstacle_wait_topic,
+                    "timeout": self.obstacle_wait_timeout,
+                    "working_dir": self.obstacle_working_directory,
+                    "setup_script": self.obstacle_setup_script_path,
+                    "pre_commands": self.obstacle_pre_commands,
+                }
+            )
+
+        if self.launch_fusion_node and self.fusion_launch_cmd:
+            steps.append(
+                {
+                    "name": "Cam-LiDAR Fusion",
+                    "command": self.fusion_launch_cmd,
+                    "wait_topic": self.fusion_wait_topic,
+                    "timeout": self.fusion_wait_timeout,
+                    "working_dir": self.fusion_working_directory,
+                    "setup_script": self.fusion_setup_script_path,
+                    "pre_commands": self.fusion_pre_commands,
+                }
+            )
+
+        if self.launch_visualizer and self.visualizer_launch_cmd:
+            steps.append(
+                {
+                    "name": "YOLO Debug Viewer",
+                    "command": self.visualizer_launch_cmd,
+                    "wait_topic": self.visualizer_wait_topic,
+                    "timeout": self.visualizer_wait_timeout,
+                    "working_dir": self.visualizer_working_directory,
+                    "setup_script": self.visualizer_setup_script_path,
+                    "pre_commands": self.visualizer_pre_commands,
+                }
+            )
 
         for step in steps:
             name = step["name"]
@@ -392,237 +564,306 @@ class BoxMonitorNode(Node):
         # ensure explore_lite starts moving once orchestration finishes
         self._publish_resume("orchestrated startup")
 
-    def _prepare_launch_command(
-        self,
-        command: str,
-        working_directory: Optional[str] = None,
-        setup_script: Optional[str] = None,
-        pre_commands: Optional[List[str]] = None,
-    ) -> str:
-        parts: List[str] = []
-        target_dir = working_directory or self.launch_working_directory
-        if target_dir:
-            parts.append(f"cd {shlex.quote(target_dir)}")
+# launch 관련 메소드 시작
+    # def _prepare_launch_command(
+    #     self,
+    #     command: str,
+    #     working_directory: Optional[str] = None,
+    #     setup_script: Optional[str] = None,
+    #     pre_commands: Optional[List[str]] = None,
+    # ) -> str:
+    #     parts: List[str] = []
+    #     target_dir = working_directory or self.launch_working_directory
+    #     if target_dir:
+    #         parts.append(f"cd {shlex.quote(target_dir)}")
 
-        script_path = setup_script if setup_script is not None else self.setup_script_path
-        if script_path:
-            effective_path = script_path
-            if not os.path.isabs(effective_path) and target_dir:
-                effective_path = os.path.join(target_dir, effective_path)
-            parts.append(f"source {shlex.quote(effective_path)}")
+    #     script_path = setup_script if setup_script is not None else self.setup_script_path
+    #     if script_path:
+    #         effective_path = script_path
+    #         if not os.path.isabs(effective_path) and target_dir:
+    #             effective_path = os.path.join(target_dir, effective_path)
+    #         parts.append(f"source {shlex.quote(effective_path)}")
 
-        if pre_commands:
-            parts.extend(pre_commands)
+    #     if pre_commands:
+    #         parts.extend(pre_commands)
 
-        parts.append(command)
-        return " && ".join(parts)
+    #     parts.append(command)
+    #     return " && ".join(parts)
+# launch 관련 메소드 끝
 
-    def _build_launch_shell(self, base_command: str) -> str:
-        return f"bash -lc {shlex.quote(base_command)}"
+# launch 관련 메소드 시작
+    # def _build_launch_shell(self, base_command: str) -> str:
+    #     return f"bash -lc {shlex.quote(base_command)}"
+# launch 관련 메소드 끝
 
-    def _build_terminal_command(self, name: str, base_command: str) -> str:
-        title = shlex.quote(name)
-        command_with_shell = shlex.quote(f"{base_command}; exec bash")
-        template = self.terminal_command_template
-        if "{name}" not in template or "{command}" not in template:
-            self.get_logger().warning(
-                "terminal_command_template must contain {name} and {command}; falling back to defaults"
-            )
-            template = "gnome-terminal --title {name} -- bash -lc {command}"
-        return template.format(name=title, command=command_with_shell)
+# launch 관련 메소드 시작
+    # def _build_terminal_command(self, name: str, base_command: str) -> str:
+    #     title = shlex.quote(name)
+    #     command_with_shell = shlex.quote(f"{base_command}; exec bash")
+    #     template = self.terminal_command_template
+    #     if "{name}" not in template or "{command}" not in template:
+    #         self.get_logger().warning(
+    #             "terminal_command_template must contain {name} and {command}; falling back to defaults"
+    #         )
+    #         template = "gnome-terminal --title {name} -- bash -lc {command}"
+    #     return template.format(name=title, command=command_with_shell)
+# launch 관련 메소드 끝
 
-    def _spawn_process(
-        self,
-        name: str,
-        command: str,
-        working_directory: Optional[str] = None,
-        setup_script: Optional[str] = None,
-        pre_commands: Optional[List[str]] = None,
-    ) -> Optional[subprocess.Popen]:
-        env = os.environ.copy()
-        base_command = self._prepare_launch_command(
-            command,
-            working_directory=working_directory,
-            setup_script=setup_script,
-            pre_commands=pre_commands,
-        )
-        self.get_logger().info(f"[{name}] Prepared launch command: {base_command}")
-        if self.launch_in_terminals:
-            full_command = self._build_terminal_command(name, base_command)
-        else:
-            full_command = self._build_launch_shell(base_command)
-        try:
-            process = subprocess.Popen(
-                full_command,
-                shell=True,
-                env=env,
-                preexec_fn=os.setsid,
-            )
-        except FileNotFoundError as exc:
-            self.get_logger().error(
-                f"Terminal command not found while launching {name}: {exc}"
-            )
-            return None
-        except Exception as exc:
-            self.get_logger().error(f"Failed to spawn {name} process: {exc}")
-            return None
+# launch 관련 메소드 시작
+    # def _spawn_process(
+    #     self,
+    #     name: str,
+    #     command: str,
+    #     working_directory: Optional[str] = None,
+    #     setup_script: Optional[str] = None,
+    #     pre_commands: Optional[List[str]] = None,
+    # ) -> Optional[subprocess.Popen]:
+    #     env = os.environ.copy()
+    #     base_command = self._prepare_launch_command(
+    #         command,
+    #         working_directory=working_directory,
+    #         setup_script=setup_script,
+    #         pre_commands=pre_commands,
+    #     )
+    #     self.get_logger().info(f"[{name}] Prepared launch command: {base_command}")
+    #     if self.launch_in_terminals:
+    #         full_command = self._build_terminal_command(name, base_command)
+    #     else:
+    #         full_command = self._build_launch_shell(base_command)
+    #     try:
+    #         process = subprocess.Popen(
+    #             full_command,
+    #             shell=True,
+    #             env=env,
+    #             preexec_fn=os.setsid,
+    #         )
+    #     except FileNotFoundError as exc:
+    #         self.get_logger().error(
+    #             f"Terminal command not found while launching {name}: {exc}"
+    #         )
+    #         return None
+    #     except Exception as exc:
+    #         self.get_logger().error(f"Failed to spawn {name} process: {exc}")
+    #         return None
+# launch 관련 메소드 끝
 
         self.launched_processes.append((name, process))
         return process
 
-    def _wait_for_topic(self, topic_name: str, timeout: float) -> bool:
-        if not topic_name:
-            return True
+# launch 관련 메소드 시작
+    # def _wait_for_topic(self, topic_name: str, timeout: float) -> bool:
+    #     if not topic_name:
+    #         return True
 
-        start = time.time()
-        poll = max(0.1, self.launch_poll_period)
-        while rclpy.ok():
-            topics = {name for name, _ in self.get_topic_names_and_types()}
-            if topic_name in topics:
-                return True
-            if timeout > 0 and (time.time() - start) > timeout:
-                return False
-            time.sleep(poll)
-        return False
+    #     start = time.time()
+    #     poll = max(0.1, self.launch_poll_period)
+    #     while rclpy.ok():
+    #         topics = {name for name, _ in self.get_topic_names_and_types()}
+    #         if topic_name in topics:
+    #             return True
+    #         if timeout > 0 and (time.time() - start) > timeout:
+    #             return False
+    #         time.sleep(poll)
+    #     return False
+# launch 관련 메소드 끝
 
-    def _on_image(self, msg: CompressedImage) -> None:
-        frame = self._decode_image(msg)
-        if frame is None:
+    def camera_info_callback(self, msg: CameraInfo) -> None:
+        if not self.camera_info_received:
+            self.image_width_px = msg.width
+            self.image_height_px = msg.height
+            self.camera_info_received = True
+            self.get_logger().info(f"Camera info received: {self.image_width_px}x{self.image_height_px}")
+
+    def _on_debug_image(self, msg: Image) -> None:
+        """Debug image callback - save image when flag is set"""
+        if not self.save_image_flag:
+            return
+        try:
+            cv_image = self.cv_bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            filename = f"{self.save_image_label}_{timestamp}.jpg"
+            filepath = os.path.join(self.image_save_dir, filename)
+            cv2.imwrite(filepath, cv_image)
+            self.get_logger().info(f"✓ Saved detection image: {filepath}")
+        except Exception as e:
+            self.get_logger().error(f"Failed to save debug image: {e}")
+        finally:
+            # Reset flag after saving
+            self.save_image_flag = False
+            self.save_image_label = ""
+
+    def trigger_save_image(self, label: str) -> None:
+        """Trigger image save with given label (called from states)"""
+        self.save_image_label = label
+        self.save_image_flag = True
+        self.get_logger().info(f"Image save triggered for: {label}")
+
+    def _on_detection_array(self, msg: DetectionArray) -> None:
+        if not self.camera_info_received:
             return
 
-        detections = self._run_inference(frame)
-        if detections:
-            self._draw_detections(frame, detections)
+        detections: List[DetectionResult] = []
+        width = self.image_width_px
+        height = self.image_height_px
+        
+        for detection in msg.detections:
+            bbox_msg = detection.bbox
+            bbox = BoundingBoxPixels.from_center_size(
+                center_x=bbox_msg.center.position.x,
+                center_y=bbox_msg.center.position.y,
+                size_x=bbox_msg.size.x,
+                size_y=bbox_msg.size.y,
+                frame_width=width,
+                frame_height=height,
+            )
+            if bbox is None:
+                continue
+            label = detection.class_name or str(detection.class_id)
+            detections.append(
+                DetectionResult(
+                    bbox=bbox,
+                    label=label,
+                    confidence=float(detection.score),
+                )
+            )
 
         now = self.get_clock().now().nanoseconds / 1e9
         if self.state is not None:
-            next_state = self.state.handle(frame, detections, now)
+            next_state = self.state.handle(detections, now)
             if next_state is not None:
                 self._transition_to(next_state)
 
-        if self.show_window:
-            frame_to_show = self._prepare_frame_for_display(frame)
-            cv2.imshow(self.window_name, frame_to_show)
-            cv2.waitKey(1)
-
-    def _decode_image(self, msg: CompressedImage) -> Optional[np.ndarray]:
-        np_arr = np.frombuffer(msg.data, dtype=np.uint8)
-        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        if frame is None:
-            self.get_logger().warning("Failed to decode compressed image")
-        return frame
-
-    def _run_inference(self, frame: np.ndarray) -> List[DetectionResult]:
+    def _state_tick(self) -> None:
+        """Periodic tick that invokes the current state's handler with
+        an empty detection list so states can handle timeouts, navigation
+        status updates, and other asynchronous events.
+        """
+        now = self.get_clock().now().nanoseconds / 1e9
+        if self.state is None:
+            return
         try:
-            results = self.model.predict(
-                source=frame,
-                conf=self.confidence_threshold,
-                imgsz=self.imgsz,
-                device=self.device,
-                verbose=False,
-                stream=False,
-            )
+            next_state = self.state.handle([], now)
+            if next_state is not None:
+                self._transition_to(next_state)
         except Exception as exc:
-            self.get_logger().error(f"Ultralytics inference failed: {exc}")
-            return []
+            self.get_logger().error(f"Error during state tick: {exc}")
 
-        height, width = frame.shape[:2]
-        detections: List[DetectionResult] = []
-        for result in results:
-            boxes = getattr(result, "boxes", None)
-            if boxes is None or boxes.xyxy is None:
+    def target_detections(self, detections: List[DetectionResult]) -> List[DetectionResult]:
+        """타겟 라벨과 일치하고, 너무 멀지 않은 (fill_ratio가 최소값 이상인) 박스만 반환"""
+        width = max(1, self.image_width_px)
+        height = max(1, self.image_height_px)
+        frame_area = width * height
+        
+        result = []
+        for d in detections:
+            if d.label != self.target_label:
                 continue
-
-            xyxy = boxes.xyxy.cpu().numpy()
-            confs = boxes.conf.cpu().numpy() if boxes.conf is not None else None
-            class_ids = boxes.cls.cpu().numpy().astype(int) if boxes.cls is not None else None
-            if confs is None or class_ids is None:
-                continue
-
-            for coords, conf, cls_id in zip(xyxy, confs, class_ids):
-                bbox = BoundingBoxPixels.from_xyxy(coords, width, height)
-                if bbox is None:
-                    continue
-                label_lookup = getattr(result, "names", {}) or {}
-                label = label_lookup.get(int(cls_id), str(int(cls_id)))
-                detections.append(
-                    DetectionResult(
-                        bbox=bbox,
-                        label=label,
-                        confidence=float(conf),
-                    )
+            
+            fill_ratio = d.bbox.area() / frame_area
+            if fill_ratio < self.min_fill_ratio_to_track:
+                self.get_logger().debug(
+                    f"Ignoring distant box: fill_ratio={fill_ratio:.3f} < min={self.min_fill_ratio_to_track}"
                 )
-
-        return detections
-
-    def _draw_detections(self, frame: np.ndarray, detections: List[DetectionResult]) -> None:
-        for detection in detections:
-            bbox_px = detection.bbox
-            color = (0, 0, 255) if detection.label == self.target_label else (0, 255, 0)
-            cv2.rectangle(
-                frame,
-                (bbox_px.x_min, bbox_px.y_min),
-                (bbox_px.x_max, bbox_px.y_max),
-                color,
-                2,
+                continue
+            
+            result.append(d)
+        
+        return result
+    
+    def get_robot_position(self) -> Optional[Tuple[float, float]]:
+        """TF를 통해 로봇의 현재 위치(map 기준)를 가져옴"""
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                'map',
+                'base_link',
+                rclpy.time.Time(),
+                timeout=rclpy.duration.Duration(seconds=0.5)
             )
+            x = transform.transform.translation.x
+            y = transform.transform.translation.y
+            return (x, y)
+        except Exception as e:
+            self.get_logger().debug(f"Could not get robot position: {e}")
+            return None
+    
+    def is_near_saved_box(self) -> bool:
+        """로봇이 저장된 박스 근처에 있는지 확인"""
+        robot_pos = self.get_robot_position()
+        if robot_pos is None:
+            return False
+        
+        robot_x, robot_y = robot_pos
+        
+        for (box_x, box_y) in self.box_poses:
+            distance = np.sqrt((robot_x - box_x)**2 + (robot_y - box_y)**2)
+            if distance < self.ignore_near_saved_box_distance:
+                self.get_logger().info(
+                    f"Robot is near saved box at ({box_x:.2f}, {box_y:.2f}), "
+                    f"distance={distance:.2f}m < {self.ignore_near_saved_box_distance}m. Ignoring detection."
+                )
+                return True
+        
+        return False
+    
+    def is_new_box(self, x, y):
+        for pose in self.box_poses:
+            ex_x, ex_y = pose[0], pose[1]
 
-            label = detection.label
-            score = detection.confidence
-            text = f"{label} {score:.2f}"
-            text_org = (bbox_px.x_min, max(0, bbox_px.y_min - 5))
-            cv2.putText(
-                frame,
-                text,
-                text_org,
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                color,
-                1,
-                cv2.LINE_AA,
-            )
+            distance = np.sqrt((x - ex_x)**2 + (y - ex_y)**2)
+            
+            if distance < self.margin:
+                return False 
+        return True
 
-    def _prepare_frame_for_display(self, frame: np.ndarray) -> np.ndarray:
-        if self.window_width <= 0 or self.window_height <= 0:
-            return frame
+    def fusion_callback(self, msg: Obstacles) -> None:
+        """Store only the latest fusion circle (from Obstacles.circles) for later validation.
 
-        height, width = frame.shape[:2]
-        if height == 0 or width == 0:
-            return frame
+        fusion_node publishes an `Obstacles` message containing one or more
+        `CircleObstacle` entries in `msg.circles`. We extract the last/closest
+        circle and store it in `self.latest_fusion_circle`.
+        """
+        if not msg or not getattr(msg, 'circles', None):
+            self.get_logger().debug("Received empty Obstacles message (no circles)")
+            return
 
-        scale = min(self.window_width / width, self.window_height / height)
-        new_width = max(1, int(round(width * scale)))
-        new_height = max(1, int(round(height * scale)))
-
-        resized = cv2.resize(
-            frame,
-            (new_width, new_height),
-            interpolation=cv2.INTER_LINEAR,
+        # Use the last circle entry (fusion_node sorts by distance and publishes
+        # only the closest one inside the Obstacles message). Defensive check.
+        circle = msg.circles[-1]
+        self.latest_fusion_circle = circle
+        x = circle.center.x
+        y = circle.center.y
+        self.get_logger().debug(
+            f"Received fusion circle at x={x:.2f}, y={y:.2f}, radius={circle.radius:.2f}"
         )
 
-        if new_width == self.window_width and new_height == self.window_height:
-            return resized
-
-        canvas = np.zeros((self.window_height, self.window_width, 3), dtype=frame.dtype)
-        x_offset = (self.window_width - new_width) // 2
-        y_offset = (self.window_height - new_height) // 2
-        canvas[
-            y_offset : y_offset + new_height,
-            x_offset : x_offset + new_width,
-        ] = resized
-        return canvas
-
-    def _on_pose(self, msg: PoseStamped) -> None:
-        self.current_pose = msg
-
-    def _on_odom(self, msg: Odometry) -> None:
-        pose_msg = PoseStamped()
-        pose_msg.header = msg.header
-        pose_msg.pose = msg.pose.pose
-        self._on_pose(pose_msg)
-
-    def _on_scan(self, msg: LaserScan) -> None:
-        self.latest_scan = msg
+    def save_latest_box_if_new(self) -> bool:
+        """
+        Save the latest fusion circle if it's a new box.
+        Returns True if a new box was saved, False otherwise.
+        """
+        if self.latest_fusion_circle is None:
+            self.get_logger().warn("No fusion circle available to save")
+            return False
+        
+        x = self.latest_fusion_circle.center.x
+        y = self.latest_fusion_circle.center.y
+        
+        if self.is_new_box(x, y):
+            self.detected_boxes.append(self.latest_fusion_circle)
+            self.box_poses.append((x, y))
+            self.get_logger().info(
+                f"✓ NEW Box SAVED at world position: x={x:.2f}, y={y:.2f}, "
+                f"radius={self.latest_fusion_circle.radius:.2f}"
+            )
+            self.get_logger().info(f"Total unique boxes saved: {len(self.detected_boxes)}")
+            # Clear after saving to prevent duplicate saves
+            self.latest_fusion_circle = None
+            return True
+        else:
+            self.get_logger().info(
+                f"✗ Box at x={x:.2f}, y={y:.2f} already exists, not saving"
+            )
+            return False
 
     def _on_resume_topic(self, msg: Bool) -> None:
         self.last_resume_command = msg.data
@@ -631,6 +872,13 @@ class BoxMonitorNode(Node):
 
     def _transition_to(self, new_state: "RobotState") -> None:
         prev_state = self.state
+        
+        if prev_state is not None and type(prev_state).__name__ == type(new_state).__name__:
+            self.get_logger().debug(
+                f"Ignoring transition to same state type: {type(new_state).__name__}"
+            )
+            return
+        
         if prev_state is not None:
             prev_state.on_exit(new_state)
             self.get_logger().info(
@@ -641,114 +889,28 @@ class BoxMonitorNode(Node):
         self.state = new_state
         self.state.on_enter(prev_state)
 
+
     def _send_cmd_vel(self, linear_x: float, angular_z: float) -> None:
-        msg = Twist()
-        msg.linear.x = float(linear_x)
-        msg.angular.z = float(angular_z)
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.twist.linear.x = float(linear_x)
+        msg.twist.angular.z = float(angular_z)
         self.cmd_vel_pub.publish(msg)
 
     def stop_robot(self) -> None:
         self._send_cmd_vel(0.0, 0.0)
 
-    def is_pose_far_from_known_boxes(self, radius: float) -> bool:
-        if not self.detected_box_positions:
-            return True
-        pose = self.current_pose
-        if pose is None:
-            # Without pose information we optimistically assume it's new to avoid missing detections
-            return True
-        x = pose.pose.position.x
-        y = pose.pose.position.y
-        for estimate in self.detected_box_positions:
-            dx = estimate.position[0] - x
-            dy = estimate.position[1] - y
-            if math.hypot(dx, dy) < radius:
-                return False
-        return True
-
-    def record_box_estimate(self, estimate: BoxWorldEstimate) -> None:
-        # Avoid duplicates within the radius threshold
-        for existing in self.detected_box_positions:
-            if math.hypot(
-                existing.position[0] - estimate.position[0],
-                existing.position[1] - estimate.position[1],
-            ) < self.box_duplicate_radius:
-                return
-        self.detected_box_positions.append(estimate)
-        # Log when boxes are recorded to provide operator feedback
-        count = len(self.detected_box_positions)
-        if count == 1:
-            self.get_logger().info("first box detected !!!!")
-        else:
-            self.get_logger().info(f"Recorded box #{count}")
-        if estimate.associated_label:
-            self.found_associated_labels.add(estimate.associated_label)
-        if len(self.detected_box_positions) > self.max_detected_boxes:
-            self.detected_box_positions = self.detected_box_positions[-self.max_detected_boxes :]
-
-    def estimate_forward_box_position(self) -> Optional[BoxWorldEstimate]:
-        if self.current_pose is None:
-            self.get_logger().warning("Cannot estimate box position without pose data")
-            return None
-        if self.latest_scan is None:
-            self.get_logger().warning("Cannot estimate box position without LaserScan data")
-            return None
-
-        scan = self.latest_scan
-        if not scan.ranges:
-            self.get_logger().warning("LaserScan contains no ranges")
-            return None
-        if scan.angle_increment == 0.0:
-            self.get_logger().warning("LaserScan angle_increment is zero; cannot compute forward index")
-            return None
-
-        zero_index = int(round((0.0 - scan.angle_min) / scan.angle_increment))
-        zero_index = max(0, min(zero_index, len(scan.ranges) - 1))
-        distance = scan.ranges[zero_index]
-        if not math.isfinite(distance):
-            self.get_logger().warning("Forward LaserScan measurement is not finite")
-            return None
-
-        pose = self.current_pose.pose
-        orientation = pose.orientation
-        # Convert quaternion to yaw (Z rotation)
-        siny_cosp = 2.0 * (orientation.w * orientation.z + orientation.x * orientation.y)
-        cosy_cosp = 1.0 - 2.0 * (orientation.y * orientation.y + orientation.z * orientation.z)
-        yaw = math.atan2(siny_cosp, cosy_cosp)
-
-        x = pose.position.x + distance * math.cos(yaw)
-        y = pose.position.y + distance * math.sin(yaw)
-        timestamp = self.get_clock().now().nanoseconds / 1e9
-        return BoxWorldEstimate(position=(x, y), range_m=distance, timestamp=timestamp)
-
-    def target_detections(self, detections: List[DetectionResult]) -> List[DetectionResult]:
-        return [det for det in detections if det.label == self.target_label]
-
-    def match_context_label(
-        self, target: DetectionResult, detections: List[DetectionResult]
-    ) -> Optional[str]:
-        if not self.associated_labels:
-            return None
-        target_center = target.bbox.center()
-        tolerance = self.context_center_tolerance_px
-        for detection in detections:
-            if detection.label not in self.associated_labels:
-                continue
-            ctx_center = detection.bbox.center()
-            if math.hypot(target_center[0] - ctx_center[0], target_center[1] - ctx_center[1]) <= tolerance:
-                return detection.label
-        return None
-
-    def _publish_resume(self, reason: Optional[str] = None) -> None:
+    def _publish_resume(self, reason: Optional[str] = None, log: bool = True) -> None:
         msg = Bool()
         msg.data = True
         self.resume_pub.publish(msg)
         self.explore_paused = False
         self.last_resume_command = True
-        if reason:
-            self.get_logger().info(f"Resumed explore_lite ({reason})")
-        else:
-            self.get_logger().info("Resumed explore_lite")
+        if log:
+            if reason:
+                self.get_logger().info(f"Resumed explore_lite ({reason})")
+            else:
+                self.get_logger().info("Resumed explore_lite")
 
     def _publish_pause(self, reason: Optional[str] = None) -> None:
         msg = Bool()
@@ -775,11 +937,6 @@ class BoxMonitorNode(Node):
 
     def destroy_node(self) -> bool:
         self.stop_robot()
-        if self.show_window:
-            try:
-                cv2.destroyWindow(self.window_name)
-            except cv2.error:
-                pass
         self._terminate_processes()
         return super().destroy_node()
 
@@ -790,7 +947,9 @@ def main(args=None) -> None:
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
-        pass
+        node.get_logger().info("Keyboard interrupt received, shutting down...")
+    except SystemExit:
+        node.get_logger().info("🎉 Mission complete signal received, shutting down gracefully...")
     finally:
         node.destroy_node()
         rclpy.shutdown()
@@ -818,7 +977,6 @@ class RobotState(ABC):
     @abstractmethod
     def handle(
         self,
-        frame: np.ndarray,
         detections: List[DetectionResult],
         timestamp: float,
     ) -> Optional["RobotState"]:
@@ -829,6 +987,7 @@ class ExploreState(RobotState):
     def __init__(self, node: BoxMonitorNode) -> None:
         super().__init__(node)
         self.consecutive_frames = 0
+        self.last_resume_time = 0.0
 
     @property
     def name(self) -> str:
@@ -838,54 +997,40 @@ class ExploreState(RobotState):
         super().on_enter(previous)
         self.consecutive_frames = 0
         self.node._publish_resume("exploration active")
+        self.last_resume_time = self.node.get_clock().now().nanoseconds / 1e9
 
     def handle(
         self,
-        frame: np.ndarray,
         detections: List[DetectionResult],
         timestamp: float,
     ) -> Optional[RobotState]:
+        # Edited By asher : original value was 2
+        if timestamp - self.last_resume_time > 10:
+            self.node._publish_resume(log=False)
+            self.last_resume_time = timestamp
+
         target_detections = self.node.target_detections(detections)
         if target_detections:
-            best_detection = max(target_detections, key=lambda det: det.confidence)
-            context_label = self.node.match_context_label(best_detection, detections)
-            if context_label is None:
-                self.node.get_logger().debug(
-                    "Box detected without associated label in vicinity; continuing exploration"
-                )
+            # 로봇이 이미 저장된 박스 근처에 있으면 무시
+            if self.node.is_near_saved_box():
                 self.consecutive_frames = 0
                 return None
-            if context_label in self.node.found_associated_labels:
-                self.node.get_logger().info(
-                    f"Skipping box because associated label '{context_label}' already recorded"
-                )
-                self.consecutive_frames = 0
-                return None
+            
             self.consecutive_frames += 1
             if self.consecutive_frames >= self.node.detection_frames_required:
-                if self.node.is_pose_far_from_known_boxes(self.node.box_duplicate_radius):
-                    return ApproachBoxState(self.node, best_detection, context_label)
-                else:
-                    self.node.get_logger().debug(
-                        "Ignoring detection near previously estimated box position"
-                    )
+                best_detection = max(target_detections, key=lambda det: det.confidence)
+                return ApproachBoxState(self.node, best_detection)
         else:
             self.consecutive_frames = 0
         return None
 
 
 class ApproachBoxState(RobotState):
-    def __init__(
-        self,
-        node: BoxMonitorNode,
-        initial_detection: DetectionResult,
-        associated_label: Optional[str],
-    ) -> None:
+    def __init__(self, node: BoxMonitorNode, initial_detection: DetectionResult) -> None:
         super().__init__(node)
         self.last_detection = initial_detection
         self.last_detection_time = node.get_clock().now().nanoseconds / 1e9
         self.frames_with_detection = 0
-        self.associated_label = associated_label
 
     @property
     def name(self) -> str:
@@ -896,9 +1041,18 @@ class ApproachBoxState(RobotState):
         self.frames_with_detection = 0
         self.node._publish_pause("approaching detected box")
 
+
+    def stop_robot_and_wait(self, duration=2.0, rate=10):
+        """정지 명령을 duration초 동안 rate Hz로 반복 발행"""
+        import time
+        interval = 1.0 / rate
+        end_time = time.time() + duration
+        while time.time() < end_time:
+            self.node._send_cmd_vel(0.0, 0.0)
+            time.sleep(interval)
+
     def handle(
         self,
-        frame: np.ndarray,
         detections: List[DetectionResult],
         timestamp: float,
     ) -> Optional[RobotState]:
@@ -906,22 +1060,62 @@ class ApproachBoxState(RobotState):
         if target is not None:
             self.last_detection = target
             self.last_detection_time = timestamp
-            context_label = self.node.match_context_label(target, detections)
-            if context_label is not None:
-                self.associated_label = context_label
             self.frames_with_detection += 1
-            if self.frames_with_detection == 1:
-                self.node.get_logger().info("Target box locked; stopping to record")
-            self._drive_towards_target(frame, target)
-            if self._is_close_enough(frame, target):
-                self.node.stop_robot()
-                return EstimateBoxPositionState(self.node, self.associated_label)
+            
+            # Drive towards target while verifying
+            self.drive_towards_target(target)
+            
+            if(self.is_close_enough(target)):
+                self.stop_robot_and_wait()
+                
+                # Save the latest fusion box if it's new
+                # call fusion for distinguish box
+                saved = self.node.save_latest_box_if_new()
+                # temporary set to true for testing 
+                if saved:
+                    self.node.get_logger().info(
+                        "Approach complete. New box saved via sensor fusion pipeline"
+                    )
+                    
+                    # 8방향 탐색 State로 전환
+                    # box_poses에서 가장 최근 저장된 박스 좌표 사용
+                    if self.node.box_poses:
+                        latest_box = self.node.box_poses[-1]
+                        box_x, box_y = latest_box[0], latest_box[1]
+                        # radius는 detected_boxes에서 가져오거나 기본값 사용
+                        box_radius = self.node.default_box_radius
+                        if len(self.node.detected_boxes) > 0:
+                            box_radius = self.node.detected_boxes[-1].radius or box_radius
+                        
+                        self.node.get_logger().info(
+                            f"Starting 8-direction inspection around box at ({box_x:.2f}, {box_y:.2f})"
+                        )
+                        return InspectBoxState(self.node, box_x, box_y, box_radius)
+                    else:
+                        # 방어 코드: box_poses가 비어있는 비정상 상황
+                        self.node.get_logger().error(
+                            "Box saved but box_poses is empty! This should not happen."
+                        )
+
+                else:
+                    self.node.get_logger().info(
+                        "Approach complete. Box was duplicate or no fusion data available. "
+                        "Resuming exploration to find new boxes."
+                    )
+                
+                # Resume exploration to find more boxes
+                self.node._publish_resume("box approach complete, resuming exploration")
+                return ExploreState(self.node)
+            
             if self.frames_with_detection >= self.node.approach_detection_frames:
                 self.node.get_logger().info(
-                    "Sustained detection reached; recording box without getting closer"
+                    "Sustained detection reached; transitioning to EstimateBoxPosition"
                 )
-                self.node.stop_robot()
-                return EstimateBoxPositionState(self.node, self.associated_label)
+
+                # Edited by asher
+                # it seems like estimateboxposition is not working properly
+                #return EstimateBoxPositionState(self.node, target)
+            
             return None
 
         self.frames_with_detection = 0
@@ -929,8 +1123,9 @@ class ApproachBoxState(RobotState):
             self.node.stop_robot()
             self.node._publish_resume("box lost; resuming exploration")
             return ExploreState(self.node)
-        # Allow a short grace period to reacquire
-        self.node.stop_robot()
+        
+        # Coasting or stopping if detection missed briefly
+        # self.node.stop_robot()
         return None
 
     def _select_target_detection(
@@ -941,12 +1136,9 @@ class ApproachBoxState(RobotState):
             return None
         return max(target_detections, key=lambda det: det.confidence)
 
-    def _drive_towards_target(
-        self, frame: np.ndarray, detection: DetectionResult
-    ) -> None:
-        height, width = frame.shape[:2]
-        if height == 0 or width == 0:
-            return
+    def drive_towards_target(self, detection: DetectionResult) -> None:
+        width = max(1, self.node.image_width_px)
+        height = max(1, self.node.image_height_px)
         bbox = detection.bbox
         bbox_center_x = (bbox.x_min + bbox.x_max) / 2.0
         frame_center_x = width / 2.0
@@ -954,9 +1146,9 @@ class ApproachBoxState(RobotState):
         angular_z = self.node.approach_angular_gain * center_error
         angular_z = float(np.clip(angular_z, -1.0, 1.0))
 
-        bbox_area = (bbox.x_max - bbox.x_min) * (bbox.y_max - bbox.y_min)
-        frame_area = height * width
-        fill_ratio = bbox_area / frame_area if frame_area > 0 else 0.0
+        
+        frame_area = width * height
+        fill_ratio = detection.bbox.area() / frame_area
         linear_x = float(
             np.clip(
                 self.node.approach_linear_speed * (1.0 - fill_ratio),
@@ -965,89 +1157,422 @@ class ApproachBoxState(RobotState):
             )
         )
 
+        # 디버그 로그 (필요시 주석 해제)
+        # self.node.get_logger().debug(
+        #     f"Driving: lin={linear_x:.2f}, ang={angular_z:.2f}, fill={fill_ratio:.2f}"
+        # )
         self.node._send_cmd_vel(linear_x, angular_z)
+        # self.node._send_cmd_vel(linear_x*10, 0)a
 
-    def _is_close_enough(self, frame: np.ndarray, detection: DetectionResult) -> bool:
-        height, width = frame.shape[:2]
-        if height == 0 or width == 0:
-            return False
-        bbox = detection.bbox
-        bbox_area = (bbox.x_max - bbox.x_min) * (bbox.y_max - bbox.y_min)
-        frame_area = height * width
-        if frame_area <= 0:
-            return False
-        fill_ratio = bbox_area / frame_area
+    def is_close_enough(self, detection: DetectionResult) -> bool:
+        width = max(1, self.node.image_width_px)
+        height = max(1, self.node.image_height_px)
+        frame_area = width * height
+        fill_ratio = detection.bbox.area() / frame_area
         return fill_ratio >= self.node.box_fill_ratio_threshold
 
 
-class EstimateBoxPositionState(RobotState):
-    def __init__(self, node: BoxMonitorNode, associated_label: Optional[str]) -> None:
+class InspectBoxState(RobotState):
+    """
+    8방향 순회하며 박스 주변을 탐색하는 State.
+    각 방향에서 cup/bottle 등을 감지할 수 있음.
+    """
+    
+    def __init__(self, node: BoxMonitorNode, box_x: float, box_y: float, box_radius: float = 0.3) -> None:
         super().__init__(node)
-        self.entry_time = node.get_clock().now().nanoseconds / 1e9
-        self.estimate_attempted = False
-        self.timeout = self.entry_time + node.estimate_wait_seconds + 2.0
-        self.associated_label = associated_label
+        self.box_x = box_x
+        self.box_y = box_y
+        self.box_radius = box_radius
 
+        self.targets = ["cup", "bottle"]
+        
+        # Navigation state
+        self.inspection_points: List[PoseStamped] = []
+        self.current_point_index: int = -1
+        self.nav_goal_handle = None
+        self.nav_result_future = None
+        self.nav_send_time: Optional[float] = None
+        self.nav_status: str = "idle"  # idle, sending, active, succeeded, failed, rejected, canceled
+        
+        # 중복 count 증가 방지 플래그
+        self.inspection_completed = False
+        
     @property
     def name(self) -> str:
-        return "EstimateBox"
-
+        return "InspectBox"
+    
     def on_enter(self, previous: Optional[RobotState]) -> None:
         super().on_enter(previous)
         self.node.stop_robot()
-        self.node._publish_pause("estimating box position")
-
-    def handle(
-        self,
-        frame: np.ndarray,
-        detections: List[DetectionResult],
-        timestamp: float,
-    ) -> Optional[RobotState]:
-        if timestamp - self.entry_time < self.node.estimate_wait_seconds:
-            self.node.stop_robot()
+        self.node._publish_pause("inspecting box with 8-direction search")
+        
+        # Nav2 서버 확인
+        self.node.get_logger().info("Checking Nav2 action server availability...")
+        if not self.node.nav_client.wait_for_server(timeout_sec=3.0):
+            self.node.get_logger().error(
+                "❌ Nav2 action server not available! "
+                "Make sure nav2 is running. Returning to ExploreState."
+            )
+            # Nav2가 없으면 바로 ExploreState로 돌아가도록 플래그 설정
+            self.inspection_completed = True
+            return
+        self.node.get_logger().info("✓ Nav2 action server is available.")
+        
+        # Compute 8 inspection poses around the box
+        self.inspection_points = self._compute_inspection_poses()
+        self.current_point_index = -1
+        self.nav_status = "idle"
+        self.inspection_completed = False  # 명시적 초기화
+        
+        self.node.get_logger().info(
+            f"InspectBoxState: Generated {len(self.inspection_points)} inspection poses "
+            f"around box at ({self.box_x:.2f}, {self.box_y:.2f})"
+        )
+        
+        # Publish visualization
+        self._publish_inspection_markers()
+        
+        # Start navigation to first point
+        self._dispatch_next_nav_point()
+    
+    def on_exit(self, next_state: Optional[RobotState]) -> None:
+        self._reset_navigation_state()
+        super().on_exit(next_state)
+    
+    def _quaternion_from_yaw(self, yaw: float) -> Quaternion:
+        half = yaw * 0.5
+        q = Quaternion()
+        q.x = 0.0
+        q.y = 0.0
+        q.z = math.sin(half)
+        q.w = math.cos(half)
+        return q
+    
+    def _make_pose_stamped(self, x: float, y: float, yaw: float) -> PoseStamped:
+        pose = PoseStamped()
+        pose.header.frame_id = "map"
+        pose.header.stamp = self.node.get_clock().now().to_msg()
+        pose.pose.position.x = float(x)
+        pose.pose.position.y = float(y)
+        pose.pose.position.z = 0.0
+        pose.pose.orientation = self._quaternion_from_yaw(yaw)
+        return pose
+    
+    def _compute_inspection_poses(self) -> List[PoseStamped]:
+        """8방향 검사 포즈 생성 (박스 중심 주위)"""
+        offset = self.box_radius + self.node.inspection_margin
+        poses: List[PoseStamped] = []
+        
+        for idx in range(8):
+            angle = idx * (math.pi / 4.0)  # 45도씩
+            px = self.box_x + offset * math.cos(angle)
+            py = self.box_y + offset * math.sin(angle)
+            # 박스 중심을 바라보는 yaw
+            yaw = math.atan2(self.box_y - py, self.box_x - px)
+            poses.append(self._make_pose_stamped(px, py, yaw))
+        
+        return poses
+    
+    def _publish_inspection_markers(self) -> None:
+        """RViz 시각화를 위한 마커 발행"""
+        now = self.node.get_clock().now().to_msg()
+        arr = MarkerArray()
+        
+        # 박스 중심 마커
+        center_marker = Marker()
+        center_marker.header.frame_id = "map"
+        center_marker.header.stamp = now
+        center_marker.ns = "box_inspection"
+        center_marker.id = 0
+        center_marker.type = Marker.SPHERE
+        center_marker.action = Marker.ADD
+        center_marker.pose.position.x = self.box_x
+        center_marker.pose.position.y = self.box_y
+        center_marker.pose.position.z = 0.0
+        center_marker.pose.orientation.w = 1.0
+        center_marker.scale.x = 0.2
+        center_marker.scale.y = 0.2
+        center_marker.scale.z = 0.2
+        center_marker.color.a = 1.0
+        center_marker.color.r = 1.0
+        center_marker.color.g = 0.5
+        center_marker.color.b = 0.0
+        arr.markers.append(center_marker)
+        
+        # 검사 포인트 마커들
+        for idx, ps in enumerate(self.inspection_points, start=1):
+            m = Marker()
+            m.header.frame_id = "map"
+            m.header.stamp = now
+            m.ns = "box_inspection"
+            m.id = 100 + idx
+            m.type = Marker.ARROW
+            m.action = Marker.ADD
+            m.pose = ps.pose
+            m.scale.x = 0.3
+            m.scale.y = 0.08
+            m.scale.z = 0.08
+            m.color.a = 1.0
+            m.color.r = 0.2
+            m.color.g = 1.0
+            m.color.b = 0.2
+            arr.markers.append(m)
+            
+            # 라벨 마커
+            t = Marker()
+            t.header.frame_id = "map"
+            t.header.stamp = now
+            t.ns = "box_inspection_text"
+            t.id = 200 + idx
+            t.type = Marker.TEXT_VIEW_FACING
+            t.action = Marker.ADD
+            t.pose.position.x = ps.pose.position.x
+            t.pose.position.y = ps.pose.position.y
+            t.pose.position.z = 0.3
+            t.pose.orientation.w = 1.0
+            t.scale.z = 0.15
+            t.color.a = 1.0
+            t.color.r = 1.0
+            t.color.g = 1.0
+            t.color.b = 1.0
+            t.text = f"P{idx}"
+            arr.markers.append(t)
+        
+        self.node.inspection_marker_pub.publish(arr)
+        
+        # PoseArray도 발행
+        pose_array = PoseArray()
+        pose_array.header.frame_id = "map"
+        pose_array.header.stamp = now
+        for ps in self.inspection_points:
+            pose_array.poses.append(ps.pose)
+        self.node.inspection_pose_pub.publish(pose_array)
+    
+    def _start_navigation(self, pose: PoseStamped) -> bool:
+        """Nav2 액션 목표 전송"""
+        if self.node.nav_client is None:
+            self.node.get_logger().error("Nav2 action client not initialized")
+            return False
+        
+        if not self.node.nav_client.wait_for_server(timeout_sec=self.node.nav_server_wait_timeout):
+            self.node.get_logger().error(
+                f"Nav2 action server '{self.node.navigate_action_name}' not available"
+            )
+            return False
+        
+        goal = NavigateToPose.Goal()
+        goal.pose = pose
+        
+        self.nav_status = "sending"
+        self.nav_send_time = self.node.get_clock().now().nanoseconds / 1e9
+        
+        send_future = self.node.nav_client.send_goal_async(goal)
+        send_future.add_done_callback(self._on_nav_goal_response)
+        return True
+    
+    def _on_nav_goal_response(self, future) -> None:
+        try:
+            goal_handle = future.result()
+        except Exception as exc:
+            self.node.get_logger().error(f"Navigation goal send failed: {exc}")
+            self.nav_status = "failed"
+            return
+        
+        if goal_handle is None or not goal_handle.accepted:
+            self.node.get_logger().warning("Navigation goal rejected")
+            self.nav_status = "rejected"
+            return
+        
+        self.nav_goal_handle = goal_handle
+        self.nav_status = "active"
+        self.nav_result_future = goal_handle.get_result_async()
+        self.nav_result_future.add_done_callback(self._on_nav_result)
+    
+    def _on_nav_result(self, future) -> None:
+        try:
+            result = future.result()
+        except Exception as exc:
+            self.node.get_logger().error(f"Navigation result retrieval failed: {exc}")
+            self.nav_status = "failed"
+            return
+        
+        status = getattr(result, "status", None)
+        if status == 4:  # SUCCEEDED
+            self.nav_status = "succeeded"
+        elif status == 2:  # CANCELED
+            self.nav_status = "canceled"
+        else:
+            self.nav_status = "failed"
+    
+    def _navigation_timed_out(self, now_s: float) -> bool:
+        if self.nav_send_time is None:
+            return False
+        if self.nav_status not in ("sending", "active"):
+            return False
+        return (now_s - self.nav_send_time) > self.node.navigation_timeout
+    
+    def _reset_navigation_state(self) -> None:
+        if self.nav_goal_handle is not None and self.nav_status in ("sending", "active"):
+            try:
+                self.nav_goal_handle.cancel_goal_async()
+            except Exception:
+                pass
+        self.nav_status = "idle"
+        self.nav_goal_handle = None
+        self.nav_result_future = None
+        self.nav_send_time = None
+    
+    def _dispatch_next_nav_point(self) -> None:
+        if not self.inspection_points:
+            return
+        
+        # 재귀 대신 반복문으로 실패 시 다음 포인트로 이동
+        max_attempts = len(self.inspection_points)
+        attempts = 0
+        
+        while attempts < max_attempts:
+            self.current_point_index += 1
+            
+            if self.current_point_index >= len(self.inspection_points):
+                self.node.get_logger().info("✓ Completed all 8-direction inspection waypoints")
+                self._reset_navigation_state()
+                self.current_point_index = -1
+                self.inspection_completed = True  # 완료 플래그 설정
+                return
+            
+            goal_pose = self.inspection_points[self.current_point_index]
+            x = goal_pose.pose.position.x
+            y = goal_pose.pose.position.y
+            self.node.get_logger().info(
+                f"Dispatching nav goal P{self.current_point_index + 1}/"
+                f"{len(self.inspection_points)}: ({x:.3f}, {y:.3f})"
+            )
+            
+            if self._start_navigation(goal_pose):
+                return  # 성공적으로 전송됨
+            
+            self.node.get_logger().warning("Failed to send nav goal; trying next point")
+            attempts += 1
+        
+        # 모든 포인트 전송 실패
+        self.node.get_logger().error("All navigation goals failed to send")
+        self._reset_navigation_state()
+        self.current_point_index = -1
+        self.inspection_completed = True
+    
+    def _finalize_inspection(self, found_object: bool = False, object_label: str = "") -> Optional[RobotState]:
+        """
+        8방향 탐색 완료 처리 (중복 호출 방지 포함)
+        found_object: cup/bottle 등 발견 여부
+        object_label: 발견한 객체 라벨
+        """
+        # 이미 완료 처리됨 - 중복 방지
+        if self.inspection_completed:
             return None
-
-        if not self.estimate_attempted:
-            estimate = self.node.estimate_forward_box_position()
-            if estimate is None:
-                if timestamp > self.timeout:
-                    self.node.get_logger().error(
-                        "Timed out while estimating box position; resuming exploration"
-                    )
-                    self.node._publish_resume("estimation timeout")
-                    return ExploreState(self.node)
-                self.node.get_logger().warning(
-                    "Awaiting pose/scan data to estimate box position"
-                )
-                return None
-            self.estimate_attempted = True
-            estimate.associated_label = self.associated_label
-            self.node.record_box_estimate(estimate)
-            if len(self.node.detected_box_positions) >= self.node.max_detected_boxes:
-                return CompleteState(self.node)
-            self.node._publish_resume("box recorded; resume explore")
-            return ExploreState(self.node)
-
-        return None
-
-
-class CompleteState(RobotState):
-    @property
-    def name(self) -> str:
-        return "Complete"
-
-    def __init__(self, node: BoxMonitorNode) -> None:
-        super().__init__(node)
-
-    def on_enter(self, previous: Optional[RobotState]) -> None:
-        super().on_enter(previous)
-        self.node.stop_robot()
-        self.node._publish_pause("all boxes located; waiting indefinitely")
+        
+        self.inspection_completed = True
+        self.node.inspected_box_count += 1
+        
+        if found_object:
+            self.node.get_logger().info(
+                f"✅ 8-direction inspection complete (found {object_label}). "
+                f"Inspected boxes: {self.node.inspected_box_count}/{self.node.required_box_count}"
+            )
+        else:
+            self.node.get_logger().info(
+                f"✅ 8-direction inspection complete. "
+                f"Inspected boxes: {self.node.inspected_box_count}/{self.node.required_box_count}"
+            )
+        
+        # 필요한 박스 개수 완료 시 미션 종료
+        if self.node.inspected_box_count >= self.node.required_box_count:
+            self.node.get_logger().info(
+                "🎉 Mission Complete! All boxes inspected. Shutting down..."
+            )
+            self.node._publish_pause("mission complete")
+            raise SystemExit
+        
+        self.node._publish_resume("inspection complete, resuming exploration")
+        return ExploreState(self.node)
 
     def handle(
         self,
-        frame: np.ndarray,
         detections: List[DetectionResult],
         timestamp: float,
     ) -> Optional[RobotState]:
+        """
+        각 웨이포인트에서 cup/bottle 등 감지 가능.
+        모든 웨이포인트 완료 시 ExploreState로 복귀.
+        """
+        now_s = self.node.get_clock().now().nanoseconds / 1e9
+        
+        # 이미 완료된 상태면 ExploreState로 복귀
+        if self.inspection_completed:
+            return self._finalize_inspection()
+        
+        # 타임아웃 체크
+        if self._navigation_timed_out(now_s):
+            self.node.get_logger().warning(
+                f"Navigation to P{self.current_point_index + 1} timed out; skipping"
+            )
+            self._reset_navigation_state()
+            self._dispatch_next_nav_point()
+            
+            # 완료 체크 (플래그 기반)
+            if self.inspection_completed:
+                return self._finalize_inspection()
+            return None
+        
+        # 네비게이션 상태 처리
+        if self.nav_status == "succeeded":
+            self.node.get_logger().info(
+                f"✓ Arrived at P{self.current_point_index + 1}; "
+                "scanning for objects..."
+            )
+            
+            # cup/bottle 감지 시 이미지 저장 후 탐색 종료
+            for d in detections:
+                if d.label in self.targets:
+                    self.node.get_logger().info(
+                        f"🎯 Detected '{d.label}' at P{self.current_point_index + 1}! Saving image..."
+                    )
+                    self.node.trigger_save_image(f"P{self.current_point_index + 1}_{d.label}")
+                    self.targets.remove(d.label)
+                    
+                    # 비동기 이미지 저장 - 플래그가 True인 동안 콜백이 처리됨
+                    # blocking sleep 대신 상태 전환 후 다음 프레임에서 저장됨
+                    self.node.get_logger().info(
+                        f"✓ Found {d.label}! Ending 8-direction inspection early."
+                    )
+                    self._reset_navigation_state()
+                    
+                    # cup/bottle 발견해도 inspected_box_count 증가
+                    return self._finalize_inspection(found_object=True, object_label=d.label)
+            
+            self._reset_navigation_state()
+            self._dispatch_next_nav_point()
+            
+            # 완료 체크 (플래그 기반)
+            if self.inspection_completed:
+                return self._finalize_inspection()
+            
+            return None
+        
+        if self.nav_status in ("failed", "rejected", "canceled"):
+            self.node.get_logger().warning(
+                f"Nav to P{self.current_point_index + 1} {self.nav_status}; skipping"
+            )
+            self._reset_navigation_state()
+            self._dispatch_next_nav_point()
+            
+            # 완료 체크 (플래그 기반)
+            if self.inspection_completed:
+                return self._finalize_inspection()
+            
+            return None
+        
+        # idle이고 완료 플래그가 설정됨
+        if self.nav_status == "idle" and self.inspection_completed:
+            return self._finalize_inspection()
+        
         return None
